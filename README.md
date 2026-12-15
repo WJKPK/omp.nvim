@@ -16,16 +16,14 @@ This plugin allows an active OMP terminal session to perfectly track your cursor
 
 ## Requirements
 
-- Neovim >= 0.10.0
+- Neovim >= 0.11.0
 - Oh My Pi >= 18.11.3
 
 ## Installation & Setup
 
-1. **Install the OMP extension:**
-
-   ```bash
-   omp plugin install omp.nvim
-   ```
+1. Install `omp` on PATH. The managed terminal loads this checkout's `src/extension.ts`
+   with `-e`; include `src/` when packaging the plugin. For standalone OMP sessions,
+   install the extension separately for cursor context only.
 
 2. **Configure Neovim (LazyVim / lazy.nvim):**
    Add the following to your Neovim plugin configuration (e.g., `~/.config/nvim/lua/plugins/omp.lua`):
@@ -42,19 +40,27 @@ This plugin allows an active OMP terminal session to perfectly track your cursor
    }
    ```
 
-3. **Add a Keymap:**
-   If using `Snacks.terminal` (included in LazyVim), you can spawn OMP in a perfectly styled side-panel. Add this to `~/.config/nvim/lua/config/keymaps.lua`:
+3. Use `:OmpToggle`, `:OmpFocus`, `:OmpHide` and `:OmpFullscreen`. Example:
 
    ```lua
-   vim.keymap.set("n", "<leader>ao", function()
-     Snacks.terminal.toggle("omp", {
-       win = {
-         position = "right",
-         width = 0.4
-       }
-     })
-   end, { desc = "Toggle Oh My Pi" })
+   local omp = require("omp")
+   omp.setup({
+     terminal = { position = "bottom", size = 0.35, compact = true },
+     review = {
+       quickfix = { position = "right", size = 32, auto_open = true, auto_close = true },
+       mappings = { accept_hunk = "ct", reject_hunk = "co", reject_with_reason = "cr",
+                    next_hunk = "]x", prev_hunk = "[x" },
+     },
+   })
+   vim.keymap.set("n", "<leader>ao", omp.toggle)
    ```
+
+Use `:OmpReviewOpen` when another quickfix list is active. `:OmpAcceptFile`,
+`:OmpRejectFile`, `:OmpAcceptAll` and `:OmpRejectAll` operate on pending changes.
+`omp.status()` reports file, hunk and issue counts. Set a mapping to `false` to disable it.
+Review stores local snapshots under `stdpath("state")/omp-review`. Unattributed
+writes are informational: inspect and accept the file, or undo manually.
+Rejections send source excerpts to the agent unless `review.feedback = false`.
 
 ## Agent Behavior
 

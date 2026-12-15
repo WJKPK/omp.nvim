@@ -3,6 +3,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { Bridge } from "./bridge.ts";
 
 type ManagedTimer = Timer;
 
@@ -34,6 +35,7 @@ interface SharedState {
 	// Last reported `label\nmessage`; only a changed failure is logged again.
 	lastFailure: string | null;
 	exitHookInstalled: boolean;
+	bridge?: Bridge | undefined;
 }
 
 // The host imports a fresh module copy per session, subagents included; state
@@ -68,6 +70,8 @@ function handleSocketMessage(
 	ctx: ExtensionContext,
 	source: unknown,
 ) {
+	if (msg && typeof msg === "object" && source instanceof net.Socket)
+		state.bridge?.receive(msg as Record<string, unknown>, source);
 	if (
 		msg &&
 		typeof msg === "object" &&
@@ -156,16 +160,14 @@ function startServer(pi: ExtensionAPI, ctx: ExtensionContext) {
 		socket.setEncoding("utf8");
 		socket.on("data", (data: string) => {
 			buffer += data;
-			if (buffer.length > MAX_BUFFER_SIZE) {
-				socket.destroy();
-				return;
-			}
 			buffer = processSocketBuffer(buffer, ctx, socket);
+			if (buffer.length > MAX_BUFFER_SIZE * 8) socket.destroy();
 		});
 
 		socket.on("error", () => {});
 
 		socket.on("close", () => {
+			state.bridge?.disconnect(socket);
 			state.clients.delete(socket);
 			if (state.activeSource !== socket) return;
 			state.activeFile = null;
@@ -228,6 +230,55 @@ function ensureListening(pi: ExtensionAPI, ctx: ExtensionContext) {
 }
 
 export default function (pi: ExtensionAPI) {
+	pi.on("session_switch", (_event, ctx) => {
+		if (state.owner !== ctx.sessionManager || !state.bridge) return;
+		const previous = state.bridge;
+		const compact = previous.expanded !== undefined;
+		previous.close();
+		const next = new Bridge(pi, ctx);
+		state.bridge = next;
+		if (previous.client)
+			next.receive(
+				{
+					type: "subscribe",
+					pid: process.env.OMP_NVIM_PID,
+					enabled: previous.enabled,
+					compact,
+				},
+				previous.client,
+			);
+	});
+	pi.on("agent_start", async (_event, ctx) => {
+		const bridge = state.bridge;
+		if (state.owner !== ctx.sessionManager || !bridge) return;
+		bridge.initializing = bridge.start();
+		await bridge.initializing;
+	});
+	pi.on("tool_call", async (event, ctx) => {
+		const bridge = state.bridge;
+		if (!bridge || state.owner !== ctx.sessionManager) return;
+		await bridge.initializing;
+		while (bridge.lock) await bridge.lock.wait;
+		bridge.observer?.begin(event.toolCallId, event.toolName, {
+			...event.input,
+		});
+	});
+	pi.on("tool_result", (event, ctx) => {
+		if (state.owner === ctx.sessionManager)
+			state.bridge?.observer?.end(event.toolCallId, event.isError);
+	});
+	pi.on("agent_end", async (_event, ctx) => {
+		const bridge = state.bridge;
+		if (state.owner !== ctx.sessionManager || !bridge) return;
+		const observer = bridge.observer;
+		try {
+			await observer?.finish();
+		} finally {
+			observer?.close();
+			if (bridge.observer === observer) bridge.observer = undefined;
+			bridge.failed = false;
+		}
+	});
 	pi.on("session_start", async (_event, ctx) => {
 		// UI-less sessions (subagents, print mode) would show the widget nowhere.
 		if (!ctx.hasUI) return;
@@ -250,6 +301,7 @@ export default function (pi: ExtensionAPI) {
 
 		// Claim only once the directory is usable: a claim that never listens
 		// locks out every later session.
+		if (process.env.OMP_NVIM_PID) state.bridge = new Bridge(pi, ctx);
 		state.activeCtx = ctx;
 		state.owner = ctx.sessionManager;
 
@@ -340,6 +392,8 @@ export default function (pi: ExtensionAPI) {
 }
 
 function cleanup() {
+	state.bridge?.close();
+	state.bridge = undefined;
 	state.activeFile = null;
 	state.activeSource = null;
 	state.activeCtx?.ui.setWidget("nvim-active-file", undefined);

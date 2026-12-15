@@ -5,16 +5,16 @@ function M.check()
 
   local version = vim.version()
   local ver_str = string.format("%d.%d.%d", version.major, version.minor, version.patch)
-  if version.major > 0 or version.minor >= 10 then
-    vim.health.ok("Neovim >= 0.10 (" .. ver_str .. ")")
+  if version.major > 0 or version.minor >= 11 then
+    vim.health.ok("Neovim >= 0.11 (" .. ver_str .. ")")
   else
-    vim.health.error("Neovim >= 0.10 required, found " .. ver_str)
+    vim.health.error("Neovim >= 0.11 required, found " .. ver_str)
   end
 
   if vim.uv then
     vim.health.ok("vim.uv available")
   else
-    vim.health.error("vim.uv not available (upgrade to Neovim >= 0.10)")
+    vim.health.error("vim.uv not available (upgrade to Neovim >= 0.11)")
   end
 
   local omp = require("omp")

@@ -1,5 +1,34 @@
 local M = {}
 local uv = vim.uv
+local review = require("omp.review")
+local terminal = require("omp.terminal")
+local surface = require("omp.surface")
+local defaults = {
+  review = {
+    enabled = true,
+    feedback = true,
+    quickfix = { position = "right", size = 32, auto_open = true, auto_close = true },
+    mappings = { accept_hunk = "ct", reject_hunk = "co", reject_with_reason = "cr", next_hunk = "]x", prev_hunk = "[x" },
+    highlights = { added = "DiffAdd", removed = "DiffDelete" },
+  },
+}
+for _, name in ipairs({ "toggle", "focus", "hide", "fullscreen" }) do
+  M[name] = terminal[name]
+end
+for _, name in ipairs({
+  "accept_hunk",
+  "reject_hunk",
+  "reject_with_reason",
+  "accept_file",
+  "reject_file",
+  "accept_all",
+  "reject_all",
+  "status",
+}) do
+  M[name] = review[name]
+end
+M.review_open, M.review_close, M.review_toggle = surface.open, surface.close, surface.toggle
+M.next_hunk, M.prev_hunk = surface.next_hunk, surface.prev_hunk
 
 local function read_info_file(path)
   local f = io.open(path, "r")
@@ -36,6 +65,9 @@ local function drop_socket(socket_path, pipe)
   end
   -- EOF and a late write error can both drop this path; never evict a reconnected pipe.
   if active_sockets[socket_path] == pipe then
+    vim.schedule(function()
+      review.disconnect(pipe)
+    end)
     active_sockets[socket_path] = nil
     scanned_mtimes[socket_path .. ".info"] = nil
   end
@@ -51,6 +83,7 @@ local function connect_socket(socket_path, info_path)
 
   pipe:connect(socket_path, function(err)
     if err then
+      pipe:close()
       active_sockets[socket_path] = nil
       if err ~= "ECONNREFUSED" and err ~= "ENOENT" then
         scanned_mtimes[info_path] = nil
@@ -59,9 +92,33 @@ local function connect_socket(socket_path, info_path)
     end
 
     active_sockets[socket_path] = pipe
-    -- OMP never writes to us, so this fires only on peer EOF/error.
+    local pending = ""
+    vim.schedule(function()
+      if active_sockets[socket_path] == pipe then
+        review.subscribe(pipe)
+      end
+    end)
     pipe:read_start(function(rerr, data)
       if rerr or not data then
+        drop_socket(socket_path, pipe)
+        return
+      end
+      pending = pending .. data
+      while true do
+        local nl = pending:find("\n", 1, true)
+        if not nl then
+          break
+        end
+        local line = pending:sub(1, nl - 1)
+        pending = pending:sub(nl + 1)
+        vim.schedule(function()
+          local ok, msg = pcall(vim.json.decode, line)
+          if ok and active_sockets[socket_path] == pipe then
+            review.receive(pipe, msg)
+          end
+        end)
+      end
+      if #pending > 8 * 1024 * 1024 then
         drop_socket(socket_path, pipe)
       end
     end)
@@ -354,7 +411,37 @@ function M._broadcast_state()
   return active_relative_path, last_broadcast_path
 end
 
-function M.setup()
+function M.setup(options)
+  local config = vim.tbl_deep_extend("force", defaults, options or {})
+  local group = vim.api.nvim_create_augroup("OmpNvimGroup", { clear = true })
+  review.setup(config.review, M, group)
+  terminal.setup(config.terminal, review.view, config.review.enabled)
+  for _, pipe in pairs(active_sockets) do
+    if pipe ~= true then
+      review.subscribe(pipe)
+    end
+  end
+  for _, name in ipairs({
+    "toggle",
+    "focus",
+    "hide",
+    "fullscreen",
+    "review_open",
+    "review_close",
+    "review_toggle",
+    "accept_hunk",
+    "reject_hunk",
+    "reject_with_reason",
+    "accept_file",
+    "reject_file",
+    "accept_all",
+    "reject_all",
+    "next_hunk",
+    "prev_hunk",
+  }) do
+    local command = name:gsub("^%l", string.upper):gsub("_(%l)", string.upper)
+    vim.api.nvim_create_user_command("Omp" .. command, M[name], {})
+  end
   ensure_sockets_dir()
   -- Reset dedupe so a reload re-broadcasts.
   last_broadcast_path = nil
@@ -362,7 +449,6 @@ function M.setup()
   ensure_watcher(true)
   sync_sockets()
 
-  local group = vim.api.nvim_create_augroup("OmpNvimGroup", { clear = true })
   update_active_path()
 
   vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost", "CursorHold", "CursorHoldI" }, {
@@ -379,6 +465,12 @@ function M.setup()
     group = group,
     callback = function()
       -- Explicit close lets OMP see the disconnect before teardown.
+      review.shutdown()
+      terminal.shutdown()
+      if active_watcher then
+        active_watcher:close()
+        active_watcher = nil
+      end
       for socket_path, pipe in pairs(active_sockets) do
         active_sockets[socket_path] = nil
         if pipe ~= true then
