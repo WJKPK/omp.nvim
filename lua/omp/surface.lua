@@ -89,7 +89,8 @@ function M.row(f, h)
   return math.max(1, math.min(h[3] + 1, n + (text:sub(-1) == "\n" and 0 or 1)))
 end
 local function owned()
-  return id and vim.fn.getqflist({ id = 0 }).id == id
+  local info = id and vim.fn.getqflist({ id = 0, context = 0 })
+  return info and info.id == id and type(info.context) == "table" and info.context.owner == "omp.review"
 end
 local function list_for_window(window)
   if window and api.nvim_win_is_valid(window) and vim.fn.getqflist({ winid = 0 }).winid == window then
@@ -100,8 +101,8 @@ local function visible()
   return id and win and list_for_window(win) == id
 end
 local function update(explicit)
-  local info = id and vim.fn.getqflist({ id = id, idx = 0, items = 0, nr = 0 })
-  if not info or info.id ~= id then
+  local info = id and vim.fn.getqflist({ id = id, idx = 0, items = 0, nr = 0, context = 0 })
+  if not info or info.id ~= id or type(info.context) ~= "table" or info.context.owner ~= "omp.review" then
     id = nil
     info = nil
   end
@@ -126,16 +127,15 @@ local function update(explicit)
       idx = #items
     end
   end
-  local spec = { items = items, title = "OMP Review", id = id }
+  local context = { owner = "omp.review", id = id }
+  local spec = { items = items, title = "OMP Review", context = context }
   if #items > 0 then
     spec.idx = idx
   end
-  if not id then
-    spec.nr = "$"
-  end
   vim.fn.setqflist({}, id and "r" or " ", spec)
-  if not id then
-    id = vim.fn.getqflist({ id = 0 }).id
+  local current = vim.fn.getqflist({ id = 0, context = 0 })
+  if current.id ~= 0 and type(current.context) == "table" and current.context.owner == "omp.review" then
+    id = current.id
   end
 end
 function M.open()
@@ -173,7 +173,8 @@ function M.open()
   api.nvim_set_current_win(previous)
 end
 function M.close()
-  if visible() then
+  -- Never close the final window; that would quit the editor.
+  if visible() and #api.nvim_list_wins() > 1 then
     api.nvim_win_close(win, false)
   end
   win = nil

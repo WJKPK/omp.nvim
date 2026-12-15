@@ -16,15 +16,14 @@ local function send(pipe, data)
   return pipe:write(vim.json.encode(data) .. "\n") ~= nil
 end
 
+-- vim.diff indices use zero-based original/new slices. Do not fabricate a
+-- deletion for an empty-file insertion; it would reverse into empty content.
 local function diff(f)
   if f.issue and f.issue ~= "unattributed write" then
     f.hunks = {}
     return
   end
   f.hunks = vim.diff(f.old or "", f.new or "", { result_type = "indices", algorithm = "histogram" })
-  if #f.hunks == 0 and f.old ~= f.new then
-    f.hunks = { { 0, 0, 0, 0 } }
-  end
 end
 local function publish()
   storage.save(session, files)
@@ -77,35 +76,73 @@ local function change(event)
   update(path, f, true)
 end
 
--- Keep line terminators in the slices: final-newline-only changes are real hunks.
-local function slice(text, start, count)
-  text = text or ""
-  local at = 1
-  local function advance(n)
-    for _ = 1, n do
-      at = (text:find("\n", at, true) or #text) + 1
-    end
-    return at
+-- Line-based hunk reconstruction. Decisions are applied one at a time and
+-- f.hunks is re-diffed after every decision, so indices are always fresh
+-- relative to f.old/f.new. vim.diff indices are converted in decision().
+local function split_lines(text)
+  if not text or text == "" then
+    return {}, false
   end
-  local left = advance(count == 0 and start or start - 1)
-  local right = advance(count)
-  return text:sub(1, left - 1), text:sub(left, right - 1), text:sub(right)
+  local eol = text:sub(-1) == "\n"
+  local lines = vim.split(text, "\n", { plain = true })
+  if eol then
+    table.remove(lines)
+  end
+  return lines, eol
+end
+local function join_lines(lines, eol)
+  if #lines == 0 then
+    return ""
+  end
+  local text = table.concat(lines, "\n")
+  return eol and text .. "\n" or text
+end
+local function region(text, start, count)
+  local lines = split_lines(text)
+  local out = {}
+  for i = start + 1, start + count do
+    out[#out + 1] = lines[i] or ""
+  end
+  return table.concat(out, "\n")
+end
+-- Replace the 0-based line range [start, start+count) of base with repl.
+local function splice(base, start, count, repl)
+  local blines, beol = split_lines(base)
+  local rlines = split_lines(repl)
+  local out = {}
+  for i = 1, start do
+    out[#out + 1] = blines[i] or ""
+  end
+  for i = 1, #rlines do
+    out[#out + 1] = rlines[i]
+  end
+  for i = start + count + 1, #blines do
+    out[#out + 1] = blines[i]
+  end
+  return join_lines(out, beol)
 end
 local function decision(f, h, accept)
   local a, b = f.old, f.new
-  if accept then
-    a, b = b, a
-  end
   if not h or #f.hunks == 1 then
+    if accept then
+      return b, b, a
+    end
     return a, a, b
   end
-  local i, j = 1, 3
-  if accept then
-    i, j = j, i
+  -- vim.diff indices are 1-based line numbers; 0 marks an insertion point
+  -- before the first line. Convert to the 0-based offsets splice() expects.
+  local function zero(i)
+    return i == 0 and 0 or i - 1
   end
-  local _, replacement = slice(a, h[i], h[i + 1])
-  local before, removed, after = slice(b, h[j], h[j + 1])
-  return before .. replacement .. after, replacement, removed
+  local i, ci, j, cj = zero(h[1]), h[2], zero(h[3]), h[4]
+  if accept then
+    -- Adopt the observed region into the accepted baseline.
+    local result = splice(a, i, ci, region(b, j, cj))
+    return result, region(b, j, cj), region(a, i, ci)
+  end
+  -- Reverse the observed region back to the accepted baseline.
+  local result = splice(b, j, cj, region(a, i, ci))
+  return result, region(a, i, ci), region(b, j, cj)
 end
 local function excerpt(s)
   if s == false then
@@ -115,7 +152,7 @@ local function excerpt(s)
 end
 local function apply(req, deadline)
   local path, f, h = req.path, req.file, req.hunk
-  if files[path] ~= f or req.revision ~= f.hunks then
+  if files[path] ~= f or not vim.deep_equal(req.revision, f.hunks) then
     return "stale selection"
   end
   if not storage.clean(path) then
@@ -129,6 +166,7 @@ local function apply(req, deadline)
     update(path, f)
     return f.issue
   end
+  -- decision() always yields a result (false marks a deletion reversal).
   local result, restored, rejected = decision(f, h, req.accept)
   if req.accept then
     f.old = result
