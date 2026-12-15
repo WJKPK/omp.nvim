@@ -455,6 +455,13 @@ function M.setup(options)
     group = group,
     callback = handle_buf_change,
   })
+  vim.api.nvim_create_autocmd("DirChanged", {
+    group = group,
+    callback = function()
+      scanned_mtimes = {}
+      handle_buf_change()
+    end,
+  })
 
   vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
     group = group,

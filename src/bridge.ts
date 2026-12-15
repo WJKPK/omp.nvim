@@ -40,7 +40,7 @@ export class Bridge {
 		) {
 			this.client = socket;
 			this.enabled = msg.enabled === true;
-			this.send({ type: "session" });
+			this.send({ type: "session", cwd: this.ctx.cwd });
 			for (const line of this.queue) socket.write(line);
 			this.queue = [];
 			this.compact(msg.compact === true);

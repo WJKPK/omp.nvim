@@ -16,14 +16,19 @@ local function send(pipe, data)
   return pipe:write(vim.json.encode(data) .. "\n") ~= nil
 end
 
--- vim.diff indices use zero-based original/new slices. Do not fabricate a
--- deletion for an empty-file insertion; it would reverse into empty content.
 local function diff(f)
   if f.issue and f.issue ~= "unattributed write" then
     f.hunks = {}
     return
   end
   f.hunks = vim.diff(f.old or "", f.new or "", { result_type = "indices", algorithm = "histogram" })
+  if #f.hunks == 0 and f.old ~= f.new then
+    f.hunks[1] = { 0, 0, 0, 0 } -- Empty file creation or deletion.
+  end
+end
+local function workspace(path)
+  root = path
+  storage.setup(root)
 end
 local function publish()
   storage.save(session, files)
@@ -76,50 +81,19 @@ local function change(event)
   update(path, f, true)
 end
 
--- Line-based hunk reconstruction. Decisions are applied one at a time and
--- f.hunks is re-diffed after every decision, so indices are always fresh
--- relative to f.old/f.new. vim.diff indices are converted in decision().
-local function split_lines(text)
-  if not text or text == "" then
-    return {}, false
+-- xdiff reports a 1-based line for nonempty ranges and a 0-based gap
+-- otherwise. Slice bytes so blank lines and the final terminator survive.
+local function slice(text, start, count)
+  local at = 1
+  local function advance(lines)
+    for _ = 1, lines do
+      at = (text:find("\n", at, true) or #text) + 1
+    end
+    return at
   end
-  local eol = text:sub(-1) == "\n"
-  local lines = vim.split(text, "\n", { plain = true })
-  if eol then
-    table.remove(lines)
-  end
-  return lines, eol
-end
-local function join_lines(lines, eol)
-  if #lines == 0 then
-    return ""
-  end
-  local text = table.concat(lines, "\n")
-  return eol and text .. "\n" or text
-end
-local function region(text, start, count)
-  local lines = split_lines(text)
-  local out = {}
-  for i = start + 1, start + count do
-    out[#out + 1] = lines[i] or ""
-  end
-  return table.concat(out, "\n")
-end
--- Replace the 0-based line range [start, start+count) of base with repl.
-local function splice(base, start, count, repl)
-  local blines, beol = split_lines(base)
-  local rlines = split_lines(repl)
-  local out = {}
-  for i = 1, start do
-    out[#out + 1] = blines[i] or ""
-  end
-  for i = 1, #rlines do
-    out[#out + 1] = rlines[i]
-  end
-  for i = start + count + 1, #blines do
-    out[#out + 1] = blines[i]
-  end
-  return join_lines(out, beol)
+  local first = advance(count == 0 and start or start - 1)
+  local last = advance(count)
+  return text:sub(1, first - 1), text:sub(first, last - 1), text:sub(last)
 end
 local function decision(f, h, accept)
   local a, b = f.old, f.new
@@ -129,20 +103,12 @@ local function decision(f, h, accept)
     end
     return a, a, b
   end
-  -- vim.diff indices are 1-based line numbers; 0 marks an insertion point
-  -- before the first line. Convert to the 0-based offsets splice() expects.
-  local function zero(i)
-    return i == 0 and 0 or i - 1
-  end
-  local i, ci, j, cj = zero(h[1]), h[2], zero(h[3]), h[4]
+  local before, old, after = slice(a, h[1], h[2])
+  local prefix, new, suffix = slice(b, h[3], h[4])
   if accept then
-    -- Adopt the observed region into the accepted baseline.
-    local result = splice(a, i, ci, region(b, j, cj))
-    return result, region(b, j, cj), region(a, i, ci)
+    return before .. new .. after, new, old
   end
-  -- Reverse the observed region back to the accepted baseline.
-  local result = splice(b, j, cj, region(a, i, ci))
-  return result, region(a, i, ci), region(b, j, cj)
+  return prefix .. old .. suffix, old, new
 end
 local function excerpt(s)
   if s == false then
@@ -166,7 +132,6 @@ local function apply(req, deadline)
     update(path, f)
     return f.issue
   end
-  -- decision() always yields a result (false marks a deletion reversal).
   local result, restored, rejected = decision(f, h, req.accept)
   if req.accept then
     f.old = result
@@ -371,6 +336,10 @@ function M.receive(pipe, msg)
     return
   end
   if msg.type == "session" then
+    local next_root = type(msg.cwd) == "string" and vim.uv.fs_realpath(msg.cwd)
+    if opts.enabled and not next_root then
+      return
+    end
     if queued then
       storage.save(session, files)
     end
@@ -378,7 +347,8 @@ function M.receive(pipe, msg)
       M.disconnect(peer)
     end
     peer = pipe
-    if opts.enabled and msg.session ~= session then
+    if opts.enabled and (msg.session ~= session or next_root ~= root) then
+      workspace(next_root)
       load(msg.session)
     else
       session = msg.session
@@ -406,16 +376,15 @@ function M.shutdown()
     surface.shutdown()
   end
   opts = nil
-  session, files = nil, {}
+  session, root, files = nil, nil, {}
 end
 function M.setup(config, actions, group)
   M.shutdown()
   opts = config
-  root = vim.uv.fs_realpath(vim.fn.getcwd())
   if not opts.enabled then
     return
   end
-  storage.setup(root)
+  workspace(vim.uv.fs_realpath(vim.fn.getcwd()))
   surface.setup(opts, actions)
   load(nil)
   api.nvim_create_autocmd({ "BufEnter", "BufReadPost", "BufModifiedSet", "BufWritePost" }, {

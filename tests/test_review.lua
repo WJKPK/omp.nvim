@@ -1,7 +1,6 @@
 local omp = require("omp")
 local review = require("omp.review")
 local surface = require("omp.surface")
-local storage = require("omp.storage")
 local uv, api = vim.uv, vim.api
 
 local function eq(actual, expected, msg)
@@ -44,8 +43,6 @@ vim.env.XDG_STATE_HOME = state
 vim.fn.mkdir(state, "p")
 local dir = vim.fs.normalize(vim.fn.tempname())
 vim.fn.mkdir(dir, "p")
-vim.cmd.cd(dir)
-storage.setup(vim.uv.fs_realpath(dir))
 
 local peer, id, server, accepted
 local function start_session()
@@ -93,7 +90,7 @@ local function start_session()
   peer = uv.new_pipe(false)
   ok(peer:connect(sock) ~= nil, "connect fake socket")
   id = "omp-review-test"
-  review.receive(peer, { type = "session", session = id })
+  review.receive(peer, { type = "session", session = id, cwd = dir })
   wait(function()
     return review.status().connected and accepted ~= nil
   end)
@@ -132,6 +129,7 @@ local function clear()
 end
 
 omp.setup({ terminal = { cmd = { "true" } } })
+vim.cmd.cd(dir) -- Session discovery happens after Neovim starts elsewhere.
 
 -- T1: sequential hunks, accept one, reject the other.
 local a = dir .. "/a"
@@ -159,6 +157,33 @@ review.accept_file()
 wait(function()
   return review.status().files == 0
 end)
+
+local gap = dir .. "/gap"
+local base = "one\ntwo\nthree\nfour\nfive\nsix\n"
+local cases = {
+  { "one\ntwo\n\nthree\nfour\nfive\nchanged\n", 3, 7, "one\ntwo\n\nthree\nfour\nfive\nsix\n" },
+  { "one\ntwo\nfour\nfive\nchanged\n", nil, 3, "one\ntwo\nthree\nfour\nfive\nchanged\n" },
+  { "changed\ntwo\nthree\nfour\nfive\nsix", nil, 6, "changed\ntwo\nthree\nfour\nfive\nsix\n" },
+}
+for _, case in ipairs(cases) do
+  local observed, accept_row, reject_row, expected = unpack(case, 1, 4)
+  edit(gap, base, observed)
+  focus(gap)
+  eq(review.status().hunks, 2, "independent hunks")
+  if accept_row then
+    api.nvim_win_set_cursor(0, { accept_row, 0 })
+    review.accept_hunk()
+    wait(function()
+      return review.status().hunks == 1
+    end)
+  end
+  api.nvim_win_set_cursor(0, { reject_row, 0 })
+  review.reject_hunk()
+  wait(function()
+    return read_disk(gap) == expected
+  end)
+  clear()
+end
 
 -- T2: creation, deletion, empty files.
 local created = dir .. "/created"
@@ -193,6 +218,16 @@ wait(function()
   return vim.fn.filereadable(deleted) == 0
 end)
 eq(vim.fn.filereadable(deleted), 0, "deletion accepted")
+for _, pair in ipairs({ { false, "" }, { "", false } }) do
+  edit(created, pair[1], pair[2])
+  focus(created)
+  eq(review.status().hunks, 1, "empty-file change is selectable")
+  review.reject_hunk()
+  wait(function()
+    return review.status().files == 0
+  end)
+  eq(read_disk(created), pair[1], "empty-file reversal preserves existence")
+end
 
 -- T3: unsafe concurrent changes are refused without touching content.
 clear()
@@ -255,12 +290,28 @@ end)
 -- T5: quickfix lifecycle and ownership.
 local q1, q2 = dir .. "/q1", dir .. "/q2"
 vim.cmd.edit(q1)
+vim.fn.setqflist({}, "f")
+vim.fn.setqflist({}, " ", { title = "older" })
+vim.fn.setqflist({}, " ", { title = "newer" })
+local newer = vim.fn.getqflist({ id = 0 }).id
+vim.cmd.colder()
 edit(q1, false, "one\n")
 edit(q2, false, "two\n")
 surface.open()
 local qf = vim.fn.getqflist({ id = 0, items = 0, title = 0 })
 ok(qf.id ~= 0, "owned list created")
 eq(#qf.items, 2, "two files listed")
+eq(vim.fn.getqflist({ id = newer, title = 0 }).title, "newer", "opening review preserves newer history")
+vim.fn.setqflist({}, " ", { title = "unrelated", items = { { filename = q1, lnum = 1, text = "diagnostic" } } })
+local unrelated = vim.fn.getqflist({ id = 0 }).id
+edit(dir .. "/q3", false, "three\n")
+wait(function()
+  return #vim.fn.getqflist({ id = qf.id, items = 0 }).items == 3
+end)
+local current = vim.fn.getqflist({ id = 0, items = 0, title = 0 })
+eq(current.id, unrelated, "background review preserves the current list")
+eq(current.title, "unrelated", "background review preserves the unrelated title")
+eq(current.items[1].text, "diagnostic", "background review preserves unrelated items")
 review.accept_all()
 wait(function()
   return review.status().files == 0

@@ -98,7 +98,7 @@ local function list_for_window(window)
   end
 end
 local function visible()
-  return id and win and list_for_window(win) == id
+  return win and owned() and list_for_window(win) == id
 end
 local function update(explicit)
   local info = id and vim.fn.getqflist({ id = id, idx = 0, items = 0, nr = 0, context = 0 })
@@ -127,15 +127,15 @@ local function update(explicit)
       idx = #items
     end
   end
-  local context = { owner = "omp.review", id = id }
-  local spec = { items = items, title = "OMP Review", context = context }
+  local spec = { items = items, title = "OMP Review", context = { owner = "omp.review" }, id = id }
+  if not id then
+    spec.nr = "$"
+  end
   if #items > 0 then
     spec.idx = idx
   end
-  vim.fn.setqflist({}, id and "r" or " ", spec)
-  local current = vim.fn.getqflist({ id = 0, context = 0 })
-  if current.id ~= 0 and type(current.context) == "table" and current.context.owner == "omp.review" then
-    id = current.id
+  if vim.fn.setqflist({}, id and "r" or " ", spec) == 0 and not id then
+    id = vim.fn.getqflist({ id = 0 }).id
   end
 end
 function M.open()
