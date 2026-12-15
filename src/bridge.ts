@@ -1,4 +1,5 @@
 import type { Socket } from "node:net";
+import { relative } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { Observer } from "./observer.ts";
 
@@ -53,6 +54,20 @@ export class Bridge {
 		)
 			return;
 		if (msg.type === "view") this.compact(msg.compact === true);
+		if (
+			msg.type === "reference" &&
+			typeof msg.file === "string" &&
+			typeof msg.first === "number" &&
+			typeof msg.last === "number"
+		) {
+			const path = relative(this.ctx.cwd, msg.file);
+			const location =
+				msg.first === msg.last ? `${msg.first}` : `${msg.first}-${msg.last}`;
+			const draft = this.ctx.ui.getEditorText();
+			const separator = draft && !/\s$/.test(draft) ? "\n" : "";
+			this.ctx.ui.setEditorText(`${draft}${separator}${path}:${location} `);
+			return;
+		}
 		if (
 			msg.type === "lock" &&
 			typeof msg.file === "string" &&

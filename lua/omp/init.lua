@@ -12,7 +12,7 @@ local defaults = {
     highlights = { added = "DiffAdd", removed = "DiffDelete" },
   },
 }
-for _, name in ipairs({ "toggle", "focus", "hide", "fullscreen" }) do
+for _, name in ipairs({ "toggle", "focus", "hide", "fullscreen", "float" }) do
   M[name] = terminal[name]
 end
 for _, name in ipairs({
@@ -29,6 +29,27 @@ for _, name in ipairs({
 end
 M.review_open, M.review_close, M.review_toggle = surface.open, surface.close, surface.toggle
 M.next_hunk, M.prev_hunk = surface.next_hunk, surface.prev_hunk
+
+--- Add a file and line range to the managed OMP composer's draft.
+--- With no arguments, use the active Visual selection or the current line.
+function M.reference(first, last)
+  local file = vim.api.nvim_buf_get_name(0)
+  if file == "" or vim.bo.buftype ~= "" or file:find("[%c]") then
+    vim.notify("OMP: select lines in a named file", vim.log.levels.WARN)
+    return
+  end
+  local mode = vim.fn.mode()
+  local visual = mode == "v" or mode == "V" or mode == "\22"
+  if not first then
+    first = visual and vim.fn.line("v") or vim.fn.line(".")
+    last = vim.fn.line(".")
+  end
+  if visual then
+    vim.cmd.normal({ args = { "\27" }, bang = true })
+  end
+  terminal.focus()
+  review.reference(file, math.min(first, last or first), math.max(first, last or first))
+end
 
 local function read_info_file(path)
   local f = io.open(path, "r")
@@ -426,6 +447,7 @@ function M.setup(options)
     "focus",
     "hide",
     "fullscreen",
+    "float",
     "review_open",
     "review_close",
     "review_toggle",
@@ -442,6 +464,9 @@ function M.setup(options)
     local command = name:gsub("^%l", string.upper):gsub("_(%l)", string.upper)
     vim.api.nvim_create_user_command("Omp" .. command, M[name], {})
   end
+  vim.api.nvim_create_user_command("OmpReference", function(command)
+    M.reference(command.line1, command.line2)
+  end, { range = true, desc = "Add file and lines to the OMP draft" })
   ensure_sockets_dir()
   -- Reset dedupe so a reload re-broadcasts.
   last_broadcast_path = nil

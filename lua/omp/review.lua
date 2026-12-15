@@ -5,6 +5,18 @@ local surface = require("omp.surface")
 local opts, session, peer, root
 local files, requests = {}, {}
 local serial, compact = 0, false
+local references, reference_timer = {}, nil
+
+local function take_references()
+  if reference_timer then
+    reference_timer:stop()
+    reference_timer:close()
+    reference_timer = nil
+  end
+  local pending = references
+  references = {}
+  return pending
+end
 local function warn(msg)
   vim.notify("OMP: " .. msg, vim.log.levels.WARN)
 end
@@ -317,6 +329,20 @@ function M.view(on, fullscreen)
     end)
   end
 end
+function M.reference(path, first, last)
+  local message = { type = "reference", file = path, first = first, last = last }
+  if send(peer, message) then
+    return
+  end
+  references[#references + 1] = message
+  if not reference_timer then
+    reference_timer = vim.defer_fn(function()
+      reference_timer = nil
+      references = {}
+      warn("could not attach file reference: OMP did not connect")
+    end, 10000)
+  end
+end
 function M.subscribe(pipe)
   if opts then
     send(pipe, { type = "subscribe", pid = vim.fn.getpid(), enabled = opts.enabled, compact = compact })
@@ -353,6 +379,9 @@ function M.receive(pipe, msg)
     else
       session = msg.session
     end
+    for _, message in ipairs(take_references()) do
+      send(peer, message)
+    end
   elseif peer == pipe and session == msg.session then
     if msg.type == "change" and opts.enabled then
       change(msg)
@@ -366,6 +395,7 @@ function M.receive(pipe, msg)
   end
 end
 function M.shutdown()
+  take_references()
   if peer then
     M.disconnect(peer)
   end

@@ -4,6 +4,7 @@ local defaults = {
   position = "bottom",
   size = 0.35,
   fullscreen = false,
+  floating = false,
   compact = true,
   cmd = { "omp", "-e", vim.api.nvim_get_runtime_file("src/extension.ts", false)[1] },
 }
@@ -14,6 +15,7 @@ local buffer
 local job_id
 local fullscreen_tab
 local split_win
+local float_win
 local fullscreen_win
 local previous_tab
 local visible_mode
@@ -42,7 +44,7 @@ end
 
 local function set_visible(mode)
   visible_mode = mode
-  emit_view(mode == "split" and opts.compact or false, mode == "fullscreen")
+  emit_view((mode == "split" or mode == "float") and opts.compact or false, mode == "fullscreen")
 end
 
 local function ensure_buffer()
@@ -68,9 +70,14 @@ local function start_job()
     env = env,
     on_exit = function(id)
       if job_id == id then
+        local closing_float = float_win
+        float_win = nil
         job_id, buffer = nil, nil
         visible_mode, split_win, fullscreen_win, fullscreen_tab = nil, nil, nil, nil
         emit_view(false, false)
+        if valid_win(closing_float) then
+          vim.api.nvim_win_close(closing_float, false)
+        end
       end
     end,
   })
@@ -135,6 +142,41 @@ local function open_fullscreen()
   set_visible("fullscreen")
 end
 
+local function float_config()
+  local columns, lines = vim.o.columns, vim.o.lines - vim.o.cmdheight
+  local width, height = math.max(1, math.floor(columns * 0.82)), math.max(1, math.floor(lines * 0.8))
+  return {
+    relative = "editor",
+    width = width,
+    height = height,
+    row = math.max(0, math.floor((lines - height - 2) / 2)),
+    col = math.max(0, math.floor((columns - width - 2) / 2)),
+    style = "minimal",
+    border = "rounded",
+  }
+end
+
+local function open_float()
+  if valid_win(float_win) then
+    vim.api.nvim_set_current_win(float_win)
+    return
+  end
+  ensure_buffer()
+  float_win = vim.api.nvim_open_win(buffer, true, float_config())
+  start_job()
+  set_visible("float")
+end
+
+local function open_default()
+  if opts.floating then
+    open_float()
+  elseif opts.fullscreen then
+    open_fullscreen()
+  else
+    open_split()
+  end
+end
+
 local function close_split()
   if valid_win(split_win) and vim.api.nvim_win_get_buf(split_win) == buffer then
     closing_window = true
@@ -162,6 +204,14 @@ function M.setup(user_opts, callback, enabled)
   reported_compact, reported_fullscreen = nil, nil
 
   autocmd_group = vim.api.nvim_create_augroup("OmpTerminal", { clear = true })
+  vim.api.nvim_create_autocmd("VimResized", {
+    group = autocmd_group,
+    callback = function()
+      if valid_win(float_win) then
+        vim.api.nvim_win_set_config(float_win, float_config())
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd("WinClosed", {
     group = autocmd_group,
     callback = function(event)
@@ -179,6 +229,9 @@ function M.setup(user_opts, callback, enabled)
         if visible_mode == "fullscreen" then
           set_visible(nil)
         end
+      elseif closed == float_win then
+        float_win = nil
+        set_visible(nil)
       end
     end,
   })
@@ -188,28 +241,32 @@ end
 function M.toggle()
   if visible_mode then
     M.hide()
-  elseif opts.fullscreen then
-    open_fullscreen()
   else
-    open_split()
+    open_default()
   end
 end
 
 function M.focus()
-  if visible_mode == "split" and valid_win(split_win) then
+  if visible_mode == "float" and valid_win(float_win) then
+    open_float()
+  elseif visible_mode == "split" and valid_win(split_win) then
     vim.api.nvim_set_current_win(split_win)
   elseif visible_mode == "fullscreen" and valid_tab(fullscreen_tab) then
     vim.api.nvim_set_current_tabpage(fullscreen_tab)
-  elseif opts.fullscreen then
-    open_fullscreen()
   else
-    open_split()
+    open_default()
   end
 end
 
 function M.hide()
   if visible_mode == "split" then
     close_split()
+  elseif visible_mode == "float" then
+    if valid_win(float_win) then
+      vim.api.nvim_win_close(float_win, false)
+    end
+    float_win = nil
+    set_visible(nil)
   elseif visible_mode == "fullscreen" then
     if valid_tab(previous_tab) then
       vim.api.nvim_set_current_tabpage(previous_tab)
@@ -228,10 +285,17 @@ function M.fullscreen()
     open_split()
     return
   end
-  if visible_mode == "split" then
-    close_split()
+  if visible_mode then
+    M.hide()
   end
   open_fullscreen()
+end
+
+function M.float()
+  if visible_mode and visible_mode ~= "float" then
+    M.hide()
+  end
+  open_float()
 end
 
 function M.is_fullscreen()
@@ -243,16 +307,14 @@ function M.shutdown()
     pcall(vim.api.nvim_del_augroup_by_id, autocmd_group)
     autocmd_group = nil
   end
-  if visible_mode == "split" then
-    close_split()
-  end
-  if visible_mode == "fullscreen" then
+  if visible_mode then
     M.hide()
   end
   if job_id then
     pcall(vim.fn.jobstop, job_id)
   end
   job_id, buffer, split_win, fullscreen_tab, fullscreen_win, previous_tab = nil, nil, nil, nil, nil, nil
+  float_win = nil
   visible_mode = nil
 end
 

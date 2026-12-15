@@ -28,6 +28,7 @@ type Handler = (event: unknown, ctx: unknown) => unknown;
 type Widget = string[] | undefined;
 
 const widget: { value: Widget } = { value: undefined };
+let draft = "Keep this draft";
 let loadTag = 0;
 
 let lockedRoot: string | null = null;
@@ -112,6 +113,10 @@ function ctxFor(sessionManager: object, hasUI = true) {
 			setWidget: (_key: string, content: Widget) => {
 				widget.value = content;
 			},
+			getEditorText: () => draft,
+			setEditorText: (text: string) => {
+				draft = text;
+			},
 		},
 		// An omitted period makes the host fire on its shortest interval.
 		setInterval: (callback: () => void, ms?: number) => {
@@ -182,6 +187,7 @@ fs.rmSync(sockPath, { recursive: true, force: true });
 fs.rmSync(infoPath, { force: true });
 if (timerCount() !== 0) fail("reclaim shutdown left a heal timer running");
 
+process.env.OMP_NVIM_PID = "1000";
 const owner = makeSessionManager("session-1");
 const ownerHandlers = await loadExtension();
 await emit(ownerHandlers, "session_start", ctxFor(owner));
@@ -201,6 +207,31 @@ client.write(
 	`${JSON.stringify({ type: "active_file", path: "lua/omp/init.lua:1" })}\n`,
 );
 await waitFor(() => widget.value?.[0] === "lua/omp/init.lua:1", "the widget");
+client.resume(); // Drain the subscription reply so cleanup can deliver EOF.
+
+for (const msg of [
+	{ type: "subscribe", pid: 1000, enabled: false },
+	{
+		type: "reference",
+		session: "wrong-session",
+		file: path.resolve("ignored"),
+		first: 1,
+		last: 1,
+	},
+	{
+		type: "reference",
+		session: owner.id,
+		file: path.resolve("lua/omp/init.lua"),
+		first: 2,
+		last: 4,
+	},
+]) {
+	client.write(`${JSON.stringify(msg)}\n`);
+}
+await waitFor(
+	() => draft === "Keep this draft\nlua/omp/init.lua:2-4 ",
+	"the reference appended to the existing draft",
+);
 
 const subagent = makeSessionManager("session-2");
 const subagentHandlers = await loadExtension();

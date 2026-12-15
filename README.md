@@ -40,12 +40,12 @@ This plugin allows an active OMP terminal session to perfectly track your cursor
    }
    ```
 
-3. Use `:OmpToggle`, `:OmpFocus`, `:OmpHide` and `:OmpFullscreen`. Example:
+3. Use `:OmpToggle`, `:OmpFocus`, `:OmpHide`, `:OmpFullscreen`, and `:OmpFloat`. Example:
 
    ```lua
    local omp = require("omp")
    omp.setup({
-     terminal = { position = "bottom", size = 0.35, compact = true },
+     terminal = { floating = true, compact = true },
      review = {
        quickfix = { position = "right", size = 32, auto_open = true, auto_close = true },
        mappings = { accept_hunk = "ct", reject_hunk = "co", reject_with_reason = "cr",
@@ -53,7 +53,19 @@ This plugin allows an active OMP terminal session to perfectly track your cursor
      },
    })
    vim.keymap.set("n", "<leader>ao", omp.toggle)
+   vim.keymap.set("x", "<leader>ar", omp.reference, { desc = "Add selection reference to OMP" })
    ```
+
+`:OmpFloat` opens or focuses a floating window. `terminal.floating = true` makes
+it the default view. `:OmpHide`, `:close`, or toggling the float off hides the
+window without stopping OMP. Reopening it keeps the same session and draft.
+Exiting OMP itself ends the process.
+
+The Visual mapping adds a `path:start-end` reference to the managed OMP
+composer without submitting the prompt or copying the selected text. It
+starts OMP if needed. `:'<,'>OmpReference` accepts an explicit line range;
+`:OmpReference` on its own references the current line. OMP reads the file
+from disk, so save unsaved edits if you want it to see them.
 
 Use `:OmpReviewOpen` when another quickfix list is active. `:OmpAcceptFile`,
 `:OmpRejectFile`, `:OmpAcceptAll` and `:OmpRejectAll` operate on pending changes.
