@@ -55,7 +55,7 @@ end
 -- Recheck after staging. link, unlike rename, cannot replace a concurrent creation.
 function M.replace(path, f, data, deadline)
   local current, mode = M.read(path)
-  if current ~= f.new then
+  if current ~= f.disk then
     return false
   end
   local tmp
@@ -66,7 +66,7 @@ function M.replace(path, f, data, deadline)
     end
   end
   local ok = false
-  if M.read(path) == current and os.time() * 1000 + 1000 < deadline then
+  if M.read(path) == f.disk and os.time() * 1000 + 1000 < deadline then
     if data == false then
       ok = uv.fs_unlink(path)
     elseif current == false then
@@ -101,28 +101,29 @@ function M.clean(path)
   return buffer(path) ~= false
 end
 
--- Update even an unmodified buffer for a deleted file, without :edit! or a write autocmd.
+-- Reload an existing clean file through Neovim so it knows the current
+-- disk timestamp. A deleted file has no native reload result.
 function M.sync(path, data)
   local b = buffer(path)
+  if b == false or M.read(path) ~= data then
+    return false
+  end
   if not b then
-    return
+    return true
   end
-  local text = data or ""
-  local dos = text:find("\r\n", 1, true) and not text:find("[^\r]\n")
-  if dos then
-    text = text:gsub("\r\n", "\n")
+  if data ~= false then
+    local ok = pcall(api.nvim_buf_call, b, function()
+      vim.cmd("silent keepalt keepjumps noautocmd edit")
+    end)
+    return ok and M.read(path) == data
   end
-  local eol = text:sub(-1) == "\n"
-  if eol then
-    text = text:sub(1, -2)
+  if not vim.deep_equal({ "" }, api.nvim_buf_get_lines(b, 0, -1, false)) then
+    api.nvim_buf_set_lines(b, 0, -1, false, { "" })
   end
-  local lines = vim.split(text, "\n", { plain = true })
-  if not vim.deep_equal(lines, api.nvim_buf_get_lines(b, 0, -1, false)) then
-    api.nvim_buf_set_lines(b, 0, -1, false, lines)
-  end
-  vim.bo[b].fileformat = dos and "dos" or "unix"
-  vim.bo[b].endofline = eol
+  vim.bo[b].fileformat = "unix"
+  vim.bo[b].endofline = false
   vim.bo[b].modified = false
+  return true
 end
 
 local function statefile(id)
@@ -140,9 +141,16 @@ function M.save(id, files)
   vim.fn.mkdir(dir, "p", 448)
   local records = {}
   for path, f in pairs(files) do
-    records[path] = { old = f.old, new = f.new, mode = f.mode, issue = f.issue }
+    records[path] = {
+      baseline = f.baseline,
+      disk = f.disk,
+      origin = f.origin,
+      mode = f.mode,
+      issue = f.issue,
+      blocked = f.blocked,
+    }
   end
-  local body = vim.json.encode({ version = 1, root = root, id = id, files = records })
+  local body = vim.json.encode({ version = 2, root = root, id = id, files = records })
   local tmp = stage(dest, vim.fn.sha256(body) .. "\n" .. body, 384)
   if not tmp or not uv.fs_rename(tmp, dest) then
     if tmp then
@@ -180,17 +188,26 @@ function M.restore(id)
   local ok, state = pcall(function()
     assert(body and hash == vim.fn.sha256(body))
     local s = vim.json.decode(body)
-    assert(s.version == 1 and s.root == root and type(s.id) == "string" and dest == statefile(s.id))
+    assert((s.version == 1 or s.version == 2) and s.root == root and type(s.id) == "string" and dest == statefile(s.id))
+    assert(type(s.files) == "table")
     for path, f in pairs(s.files) do
+      assert(M.inside(path) and type(f) == "table")
+      if s.version == 1 then
+        f.baseline, f.disk = f.old, f.new
+        f.origin, f.blocked = nil, nil
+        f.old, f.new = nil, nil
+      end
       assert(
-        M.inside(path)
-          and content(f.old)
-          and content(f.new)
+        content(f.baseline)
+          and content(f.disk)
           and type(f.mode) == "number"
-          and (not f.issue or type(f.issue) == "string")
+          and (f.origin == nil or type(f.origin) == "string")
+          and (f.issue == nil or type(f.issue) == "string")
+          and (f.blocked == nil or type(f.blocked) == "string")
       )
-      if not f.issue and M.read(path) ~= f.new then
+      if M.read(path) ~= f.disk then
         f.issue = "changed since snapshot"
+        f.origin = "unknown"
       end
     end
     return s

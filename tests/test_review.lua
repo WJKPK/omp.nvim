@@ -45,6 +45,7 @@ local dir = vim.fs.normalize(vim.fn.tempname())
 vim.fn.mkdir(dir, "p")
 
 local peer, id, server, accepted
+local saves, write_events = {}, {}
 local function start_session()
   if peer and not peer:is_closing() then
     peer:close()
@@ -72,6 +73,12 @@ local function start_session()
         local line = buf:sub(1, nl - 1)
         buf = buf:sub(nl + 1)
         local msg = vim.json.decode(line)
+        if msg.type == "saved" then
+          saves[#saves + 1] = msg
+        end
+        if msg.type == "write_started" or msg.type == "write_finished" then
+          write_events[#write_events + 1] = msg
+        end
         if msg.type == "lock" then
           -- Simulate the OMP extension granting the review lease. Defer out
           -- of the fast-event context so Neovim APIs are usable.
@@ -128,7 +135,23 @@ local function clear()
   end, 3000)
 end
 
-omp.setup({ terminal = { cmd = { "true" } } })
+local ns = api.nvim_get_namespaces()["omp.review"]
+local hint = "za Accept · co Reject · cr Reject with reason · ]x Next"
+local function hints()
+  local found = {}
+  for _, mark in ipairs(api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true })) do
+    local lines = mark[4].virt_lines
+    if lines and lines[1][1][2] == "Comment" then
+      found[#found + 1] = { mark[2] + 1, mark[4].virt_lines_above, lines[1][1][1] }
+    end
+  end
+  return found
+end
+
+omp.setup({
+  terminal = { cmd = { "true" } },
+  review = { mappings = { accept_hunk = "za", prev_hunk = false } },
+})
 vim.cmd.cd(dir) -- Session discovery happens after Neovim starts elsewhere.
 
 -- T1: sequential hunks, accept one, reject the other.
@@ -139,18 +162,24 @@ start_session()
 edit(a, "base\nuser\nmiddle\nend\n", "agent\nuser\nmiddle\nend\n")
 edit(a, "agent\nuser\nmiddle\nend\n", "agent\nuser\nagent-middle\nend\n")
 eq(review.status().hunks, 2, "two pending hunks")
+wait(function()
+  return #hints() == 2
+end)
+eq(hints(), { { 1, false, hint }, { 3, true, hint } }, "one hint per hunk with configured shortcuts")
 api.nvim_win_set_cursor(0, { 1, 0 })
 review.accept_hunk()
 wait(function()
   return review.status().hunks == 1
 end)
 eq(read_disk(a), "agent\nuser\nagent-middle\nend\n", "accept leaves disk unchanged")
+eq(hints(), { { 3, true, hint } }, "accepted hunk loses its hint")
 api.nvim_win_set_cursor(0, { 3, 0 })
 review.reject_hunk()
 wait(function()
   return review.status().files == 0
 end)
 eq(read_disk(a), "agent\nuser\nmiddle\nend\n", "only second hunk reversed")
+eq(hints(), {}, "resolved file loses all hints")
 edit(a, "agent\nuser\nmiddle\nend\n", "agent\nuser\nmiddle\nagent-end\n")
 eq(review.status().hunks, 1, "later edit pending")
 review.accept_file()
@@ -163,13 +192,20 @@ local base = "one\ntwo\nthree\nfour\nfive\nsix\n"
 local cases = {
   { "one\ntwo\n\nthree\nfour\nfive\nchanged\n", 3, 7, "one\ntwo\n\nthree\nfour\nfive\nsix\n" },
   { "one\ntwo\nfour\nfive\nchanged\n", nil, 3, "one\ntwo\nthree\nfour\nfive\nchanged\n" },
+  { "changed\ntwo\nthree\nfour\nfive\n", nil, 5, "changed\ntwo\nthree\nfour\nfive\nsix\n", true },
   { "changed\ntwo\nthree\nfour\nfive\nsix", nil, 6, "changed\ntwo\nthree\nfour\nfive\nsix\n" },
 }
 for _, case in ipairs(cases) do
-  local observed, accept_row, reject_row, expected = unpack(case, 1, 4)
+  local observed, accept_row, reject_row, expected, eof = unpack(case, 1, 5)
   edit(gap, base, observed)
   focus(gap)
   eq(review.status().hunks, 2, "independent hunks")
+  if accept_row then
+    eq(hints()[1], { accept_row, true, hint }, "pure insertion has a hint")
+  else
+    local index = reject_row == 3 and 1 or 2
+    eq(hints()[index], { reject_row, not eof, hint }, "hint follows deletion or replacement, including EOF")
+  end
   if accept_row then
     api.nvim_win_set_cursor(0, { accept_row, 0 })
     review.accept_hunk()
@@ -222,6 +258,7 @@ for _, pair in ipairs({ { false, "" }, { "", false } }) do
   edit(created, pair[1], pair[2])
   focus(created)
   eq(review.status().hunks, 1, "empty-file change is selectable")
+  eq(hints(), { { 1, false, hint } }, "empty-file change has a hint")
   review.reject_hunk()
   wait(function()
     return review.status().files == 0
@@ -259,6 +296,7 @@ clear()
 local uncertain = dir .. "/uncertain"
 edit(uncertain, false, "uncertain\n", "unattributed write")
 focus(uncertain)
+eq(hints(), {}, "unattributed write has no hunk actions")
 vim.wait(200)
 local uncertain_before = read_disk(uncertain)
 review.reject_file()
@@ -332,6 +370,187 @@ review.accept_file()
 wait(function()
   return review.status().files == 0
 end)
+
+-- Independent edits merge in the buffer, without saving the user's changes.
+local clash = dir .. "/clash"
+local original = "import\ncontext\nfunction\n"
+local on_disk = "import\ncontext\nagent function\n"
+write_disk(clash, original)
+focus(clash)
+api.nvim_buf_set_lines(0, 0, 1, false, { "my import" })
+edit(clash, original, on_disk)
+local conflict_ns = api.nvim_get_namespaces()["omp.write_conflict"]
+local function conflict_marks()
+  return api.nvim_buf_get_extmarks(0, conflict_ns, 0, -1, { details = true })
+end
+eq(#conflict_marks(), 0, "disjoint edits are not presented as conflicts")
+eq(api.nvim_buf_get_lines(0, 0, -1, false), { "my import", "context", "agent function" }, "merged buffer")
+eq(read_disk(clash), on_disk, "automatic merge does not save")
+ok(vim.bo.modified, "local edits are still unsaved")
+vim.cmd.OmpConflictWrite()
+eq(read_disk(clash), "my import\ncontext\nagent function\n", "save preserves both choices")
+eq(review.status().hunks, 1, "only agent change remains pending")
+api.nvim_win_set_cursor(0, { 3, 0 })
+review.reject_hunk()
+wait(function()
+  return review.status().files == 0
+end)
+eq(read_disk(clash), "my import\ncontext\nfunction\n", "reject preserves user's edit")
+
+-- A genuine overlap retains the user's text and offers a guarded disk choice.
+local overlap_before = read_disk(clash)
+local overlap_disk = "my import\ncontext\nagent function\n"
+api.nvim_buf_set_lines(0, 2, 3, false, { "my function" })
+edit(clash, overlap_before, overlap_disk)
+ok(#conflict_marks() > 0, "overlap has inline marks")
+eq(conflict_marks()[1][4].virt_lines[1][1][2], "WarningMsg", "inline conflict action hint")
+local function blocked_write()
+  local saved_ok, err = pcall(vim.cmd.write)
+  ok(not saved_ok and tostring(err):find("OMP:", 1, true), tostring(err))
+end
+blocked_write()
+eq(read_disk(clash), overlap_disk, "blocked write preserves the agent revision")
+api.nvim_win_set_cursor(0, { 3, 0 })
+vim.cmd.OmpConflictUseDisk()
+eq(#conflict_marks(), 0, "overlap choice resolved")
+vim.cmd.OmpConflictWrite()
+eq(review.status().hunks, 1, "using disk does not accept review")
+clear()
+
+-- A normal save rebases pending review without claiming the local edit.
+local ordinary = dir .. "/ordinary"
+write_disk(ordinary, original)
+focus(ordinary)
+edit(ordinary, original, on_disk)
+api.nvim_buf_set_lines(0, 0, 1, false, { "user import" })
+vim.cmd.write()
+api.nvim_win_set_cursor(0, { 3, 0 })
+review.reject_hunk()
+wait(function()
+  return review.status().files == 0
+end)
+eq(read_disk(ordinary), "user import\ncontext\nfunction\n", "reject after a normal save keeps user change")
+
+local partial = dir .. "/partial-user"
+local partial_agent = "agent import\ncontext\nagent function\n"
+write_disk(partial, original)
+focus(partial)
+edit(partial, original, partial_agent)
+api.nvim_buf_set_lines(0, 0, 1, false, { "user import" })
+vim.cmd.write()
+eq(review.status().issues, 1, "overlap is informational")
+eq(review.status().hunks, 1, "independent agent hunk remains actionable")
+api.nvim_win_set_cursor(0, { 3, 0 })
+review.reject_hunk()
+wait(function()
+  return review.status().hunks == 0
+end)
+eq(read_disk(partial), "user import\ncontext\nfunction\n", "reject leaves the overlap untouched")
+clear()
+focus(clash)
+
+-- Concurrent disk replacement invalidates an already confirmed resolution.
+local previous = read_disk(clash)
+api.nvim_buf_set_lines(0, 2, 3, false, { "my function" })
+local conflicting_disk = "my import\ncontext\nconflicting function\n"
+edit(clash, previous, conflicting_disk)
+vim.cmd.OmpConflictManual()
+local newer_disk = "my import\ncontext\nnewer function\n"
+write_disk(clash, newer_disk)
+blocked_write()
+eq(read_disk(clash), newer_disk, "disk change invalidates a manual resolution")
+api.nvim_buf_set_lines(0, 2, 3, false, { "merged function" })
+vim.cmd.OmpConflictManual()
+vim.cmd.OmpConflictWrite()
+eq(read_disk(clash), "my import\ncontext\nmerged function\n", "manual resolution saved explicitly")
+eq(review.status().hunks, 0, "ambiguous result not offered for rejection")
+eq(review.status().issues, 1, "ambiguous result remains informational")
+clear()
+
+previous = read_disk(clash)
+vim.cmd("let &undolevels = &undolevels") -- Start a separate undo block in this scripted test.
+api.nvim_buf_set_lines(0, 2, 3, false, { "discard this edit" })
+edit(clash, previous, overlap_disk)
+vim.cmd.undo()
+wait(function()
+  return #conflict_marks() == 0 and api.nvim_buf_get_lines(0, 2, 3, false)[1] == "agent function"
+end)
+clear()
+
+-- A write before the observer catches up is still guarded by the buffer base.
+local unseen = dir .. "/unseen"
+write_disk(unseen, original)
+focus(unseen)
+api.nvim_buf_set_lines(0, 0, -1, false, { "user import", "context", "user function" })
+local unseen_disk = "disk import\ncontext\ndisk function\n"
+write_disk(unseen, unseen_disk)
+local wrote, failure = pcall(vim.cmd.write, { bang = true })
+ok(not wrote and tostring(failure):find("OMP:", 1, true), "guard catches a write before the observer")
+eq(read_disk(unseen), unseen_disk, "unobserved disk revision is preserved")
+api.nvim_win_set_cursor(0, { 1, 0 })
+surface.next_hunk()
+eq(vim.fn.line("."), 3, "next jumps to the second conflict")
+vim.cmd.OmpConflictUseDisk()
+surface.prev_hunk()
+eq(vim.fn.line("."), 1, "previous jumps to the remaining conflict")
+vim.cmd.OmpConflictKeep()
+vim.cmd.OmpConflictWrite()
+eq(read_disk(unseen), "user import\ncontext\ndisk function\n", "independent conflict choices are saved")
+
+local new_path = dir .. "/concurrent-create"
+focus(new_path)
+api.nvim_buf_set_lines(0, 0, -1, false, { "user created" })
+write_disk(new_path, "disk created\n")
+wrote, failure = pcall(vim.cmd.write, { bang = true })
+ok(not wrote and tostring(failure):find("OMP:", 1, true), "guard catches a concurrent creation")
+eq(read_disk(new_path), "disk created\n", "a concurrent creation is not overwritten")
+vim.cmd.OmpConflictUseDisk()
+vim.cmd.OmpConflictWrite()
+
+-- A newer agent revision with the same hunk coordinates invalidates a decision.
+local stale = dir .. "/stale"
+write_disk(stale, "old\n")
+focus(stale)
+edit(stale, "old\n", "first\n")
+local original_input, reply = vim.ui.input
+vim.ui.input = function(_, callback)
+  reply = callback
+end
+review.reject_with_reason()
+vim.ui.input = original_input
+ok(reply, "rejection prompt captured the original revision")
+edit(stale, "first\n", "second\n")
+reply("old decision")
+vim.wait(100)
+eq(read_disk(stale), "second\n", "stale decision cannot revert a same-shaped hunk")
+eq(review.status().hunks, 1, "newer revision is still available for review")
+clear()
+vim.wait(350)
+saves, write_events = {}, {}
+local saved_path = dir .. "/saved file"
+write_disk(saved_path, "original\n")
+focus(saved_path)
+for _, value in ipairs({ "first", "second" }) do
+  api.nvim_buf_set_lines(0, 0, -1, false, { value })
+  vim.cmd.write()
+end
+wait(function()
+  return #saves > 0
+end)
+eq(saves, { { type = "saved", files = { "saved file" }, session = id } }, "batched paths only")
+eq(#write_events, 4, "technical write events are not batched")
+for i, pair in ipairs({ { "original\n", "first\n" }, { "first\n", "second\n" } }) do
+  local start, finish = write_events[i * 2 - 1], write_events[i * 2]
+  eq(start.type, "write_started", "technical start precedes finish")
+  eq(start.operation, finish.operation, "save operation identity")
+  eq(start.file, saved_path, "canonical technical path")
+  eq(start.before, vim.fn.sha256(pair[1]), "expected previous revision")
+  eq(finish.after, vim.fn.sha256(pair[2]), "observed saved revision")
+end
+vim.cmd.write()
+review.disconnect(peer)
+vim.wait(350)
+eq(#saves, 1, "disconnect drops pending saves")
 
 if peer and not peer:is_closing() then
   peer:close()

@@ -2,6 +2,11 @@ local M = {}
 local api = vim.api
 local storage = require("omp.storage")
 local surface = require("omp.surface")
+local conflict = require("omp.conflict")
+local document = require("omp.document")
+local saves = require("omp.saves")
+local reset_saves
+local conflicts
 local opts, session, peer, root
 local files, requests = {}, {}
 local serial, compact = 0, false
@@ -28,46 +33,55 @@ local function send(pipe, data)
   return pipe:write(vim.json.encode(data) .. "\n") ~= nil
 end
 
-local function diff(f)
-  if f.issue and f.issue ~= "unattributed write" then
-    f.hunks = {}
-    return
-  end
-  f.hunks = vim.diff(f.old or "", f.new or "", { result_type = "indices", algorithm = "histogram" })
-  if #f.hunks == 0 and f.old ~= f.new then
-    f.hunks[1] = { 0, 0, 0, 0 } -- Empty file creation or deletion.
-  end
-end
 local function workspace(path)
   root = path
   storage.setup(root)
 end
+local function refresh()
+  surface.refresh(files, conflicts.summary())
+end
 local function publish()
   storage.save(session, files)
-  surface.refresh(files)
+  refresh()
 end
 local function load(id)
   session, files = storage.restore(id)
   for _, f in pairs(files) do
-    diff(f)
+    document.refresh(f)
   end
-  surface.refresh(files)
+  refresh()
 end
-local queued = false
+local queued
+local function flush()
+  if queued then
+    queued = nil
+    storage.save(session, files)
+  end
+end
+
+local function sync(path, disk)
+  if storage.sync(path, disk) then
+    conflicts.capture(path, disk)
+    return true
+  end
+  return false
+end
 local function update(path, f, background)
-  if f.old == f.new and (not f.issue or f.issue == "unattributed write") then
+  document.refresh(f)
+  if not document.pending(f) then
     files[path] = nil
   else
-    diff(f)
     files[path] = f
   end
   if not background then
+    queued = nil
     publish()
   elseif not queued then
-    queued = true
+    local token = {}
+    queued = token
     vim.schedule(function()
-      queued = false
-      if opts and opts.enabled then
+      if queued == token then
+        queued = nil
         publish()
       end
     end)
@@ -75,53 +89,54 @@ local function update(path, f, background)
 end
 local function change(event)
   local path = event.file
-  if not storage.inside(path) then
+  if not storage.inside(path)
+      or (type(event.old) ~= "string" and event.old ~= false)
+      or (type(event.new) ~= "string" and event.new ~= false)
+      or type(event.mode) ~= "number"
+      or (event.issue ~= nil and type(event.issue) ~= "string") then
     return
   end
-  local f = files[path] or { old = event.old, new = event.old, mode = event.mode }
-  if files[path] and f.new == event.new and event.old ~= event.new then
+  local f = files[path]
+  local disk = storage.read(path)
+  if event.origin == "user" and not event.issue and disk == event.new then
+    if f and f.disk ~= disk then
+      document.user_saved(f, event.old, disk)
+      update(path, f, true)
+    end
     return
   end
-  if f.new ~= event.old then
-    f.issue = "overlapping revisions"
+  if f and f.disk == disk and (event.new ~= disk or not event.issue) then
+    return
   end
-  f.issue = f.issue or event.issue
-  f.new = event.new
-  if (not f.issue or f.issue == "unattributed write") and storage.read(path) == f.new then
-    storage.sync(path, f.new)
+  -- Delayed observations are not authority for the current disk revision.
+  local issue = event.issue
+  if disk ~= event.new then
+    issue = issue or "disk changed after observation"
+  elseif event.origin and event.origin ~= "agent" then
+    issue = issue or "unattributed write"
+  end
+  local origin = not issue and "agent" or "unknown"
+  f = document.observe(f, event.old, event.new, event.mode, origin, issue)
+  if disk ~= nil then
+    conflicts.observe(path, disk)
+  end
+  if not conflicts.pending(path) and disk ~= nil and disk == f.disk then
+    sync(path, disk)
   end
   update(path, f, true)
 end
 
--- xdiff reports a 1-based line for nonempty ranges and a 0-based gap
--- otherwise. Slice bytes so blank lines and the final terminator survive.
-local function slice(text, start, count)
-  local at = 1
-  local function advance(lines)
-    for _ = 1, lines do
-      at = (text:find("\n", at, true) or #text) + 1
-    end
-    return at
+local function user_written(path, before, result)
+  if result ~= nil then
+    conflicts.capture(path, result)
   end
-  local first = advance(count == 0 and start or start - 1)
-  local last = advance(count)
-  return text:sub(1, first - 1), text:sub(first, last - 1), text:sub(last)
+  local f = files[path]
+  if f and result ~= nil and result ~= f.disk then
+    document.user_saved(f, before, result)
+    update(path, f, true)
+  end
 end
-local function decision(f, h, accept)
-  local a, b = f.old, f.new
-  if not h or #f.hunks == 1 then
-    if accept then
-      return b, b, a
-    end
-    return a, a, b
-  end
-  local before, old, after = slice(a, h[1], h[2])
-  local prefix, new, suffix = slice(b, h[3], h[4])
-  if accept then
-    return before .. new .. after, new, old
-  end
-  return prefix .. old .. suffix, old, new
-end
+
 local function excerpt(s)
   if s == false then
     return "<absent>"
@@ -130,8 +145,11 @@ local function excerpt(s)
 end
 local function apply(req, deadline)
   local path, f, h = req.path, req.file, req.hunk
-  if files[path] ~= f or not vim.deep_equal(req.revision, f.hunks) then
+  if files[path] ~= f or req.revision ~= f.revision then
     return "stale selection"
+  end
+  if conflicts.pending(path) then
+    return "resolve and save the write conflict first"
   end
   if not storage.clean(path) then
     return "unsaved or non-editable buffer"
@@ -139,20 +157,25 @@ local function apply(req, deadline)
   if f.issue and (not req.accept or h) then
     return f.issue
   end
-  if not f.issue and storage.read(path) ~= f.new then
+  if not f.issue and storage.read(path) ~= f.disk then
     f.issue = "disk changed"
     update(path, f)
     return f.issue
   end
-  local result, restored, rejected = decision(f, h, req.accept)
+  if not req.accept and not h and f.blocked and #f.hunks == 0 then
+    return f.blocked
+  end
+  local result, restored, rejected = document.decision(f, h, req.accept)
   if req.accept then
-    f.old = result
-    f.issue = nil
+    f.baseline = result
+    if not h then
+      f.issue, f.blocked = nil, nil
+    end
   else
     if not storage.replace(path, f, result, deadline) then
       return "unsafe or failed write"
     end
-    f.new = result
+    f.disk = result
     req.changed = true
     req.content = result ~= false and vim.fn.sha256(result) or false
     if opts.feedback then
@@ -164,7 +187,7 @@ local function apply(req, deadline)
         excerpt(req.reason or "")
       )
     end
-    storage.sync(path, result)
+    sync(path, result)
   end
   update(path, f)
 end
@@ -196,7 +219,7 @@ local function request(path, h, accept, reason, done)
   end
   if not peer then
     if accept then
-      return done(apply({ path = path, file = f, hunk = h, revision = f.hunks, accept = true }))
+      return done(apply({ path = path, file = f, hunk = h, revision = f.revision, accept = true }))
     end
     return done("resume this OMP session before rejecting")
   end
@@ -206,7 +229,7 @@ local function request(path, h, accept, reason, done)
     path = path,
     file = f,
     hunk = h,
-    revision = f.hunks,
+    revision = f.revision,
     accept = accept,
     reason = reason,
     done = done,
@@ -232,9 +255,9 @@ local function hunk(accept, reason)
   if not f then
     return warn("no pending change")
   end
-  local rev = f.hunks
+  local rev = f.revision
   local row = vim.fn.line(".")
-  for _, h in ipairs(rev) do
+  for _, h in ipairs(f.hunks) do
     local first = surface.row(f, h)
     if row >= first and row < first + math.max(1, h[4]) then
       if reason then
@@ -242,7 +265,7 @@ local function hunk(accept, reason)
           if value == nil then
             return
           end
-          if files[path] ~= f or rev ~= f.hunks then
+          if files[path] ~= f or rev ~= f.revision then
             return warn("stale selection")
           end
           request(path, h, false, value, report)
@@ -258,7 +281,7 @@ end
 local function all(accept)
   local pending, failed = {}, {}
   for path, f in pairs(files) do
-    pending[path] = f.hunks
+    pending[path] = f.revision
   end
   local total = vim.tbl_count(pending)
   local function step()
@@ -280,7 +303,7 @@ local function all(accept)
       end
       vim.schedule(step)
     end
-    if not files[path] or files[path].hunks ~= rev then
+    if not files[path] or files[path].revision ~= rev then
       return done("stale selection")
     end
     request(path, nil, accept, nil, done)
@@ -312,7 +335,7 @@ function M.status()
   local n, issues = 0, 0
   for _, f in pairs(files) do
     n = n + #f.hunks
-    if f.issue then
+    if f.issue or f.blocked then
       issues = issues + 1
     end
   end
@@ -324,7 +347,7 @@ function M.view(on, fullscreen)
   if opts and opts.enabled and not fullscreen then
     vim.schedule(function()
       if opts and opts.enabled then
-        surface.refresh(files)
+        refresh()
       end
     end)
   end
@@ -353,6 +376,9 @@ function M.disconnect(pipe)
     return
   end
   peer = nil
+  if reset_saves then
+    reset_saves()
+  end
   for id in pairs(requests) do
     complete(id)
   end
@@ -366,18 +392,33 @@ function M.receive(pipe, msg)
     if opts.enabled and not next_root then
       return
     end
-    if queued then
-      storage.save(session, files)
-    end
+    flush()
     if peer then
       M.disconnect(peer)
     end
     peer = pipe
     if opts.enabled and (msg.session ~= session or next_root ~= root) then
-      workspace(next_root)
+      if next_root ~= root then
+        conflicts.clear()
+        workspace(next_root)
+        conflicts.reseed()
+      end
       load(msg.session)
     else
       session = msg.session
+      if opts.enabled then
+        for path, f in pairs(files) do
+          local disk = storage.read(path)
+          if disk ~= f.disk then
+            f.issue, f.origin = "changed while disconnected", "unknown"
+            if disk ~= nil then
+              conflicts.observe(path, disk)
+            end
+            document.refresh(f)
+          end
+        end
+        publish()
+      end
     end
     for _, message in ipairs(take_references()) do
       send(peer, message)
@@ -399,10 +440,14 @@ function M.shutdown()
   if peer then
     M.disconnect(peer)
   end
+  if reset_saves then
+    reset_saves()
+    reset_saves = nil
+  end
   if opts and opts.enabled then
-    if queued then
-      storage.save(session, files)
-    end
+    flush()
+    conflicts.clear()
+    conflicts = nil
     surface.shutdown()
   end
   opts = nil
@@ -416,7 +461,25 @@ function M.setup(config, actions, group)
   end
   workspace(vim.uv.fs_realpath(vim.fn.getcwd()))
   surface.setup(opts, actions)
+  local instance, redraw_pending
+  instance = conflict.new(opts, group, function()
+    if not redraw_pending then
+      redraw_pending = true
+      vim.schedule(function()
+        redraw_pending = false
+        if conflicts == instance then
+          refresh()
+        end
+      end)
+    end
+  end, sync)
+  conflicts = instance
   load(nil)
+  reset_saves = saves.new(group, function(message)
+    return send(peer, message)
+  end, function(path)
+    return root and vim.fs.relpath(root, path)
+  end, user_written)
   api.nvim_create_autocmd({ "BufEnter", "BufReadPost", "BufModifiedSet", "BufWritePost" }, {
     group = group,
     callback = function(ev)
@@ -427,12 +490,12 @@ function M.setup(config, actions, group)
             return
           end
           local f = files[path]
-          if f and not f.issue and storage.read(path) ~= f.new then
+          if f and not f.issue and storage.read(path) ~= f.disk then
             f.issue = "disk changed"
-            diff(f)
+            document.refresh(f)
             publish()
           else
-            surface.refresh(files)
+            refresh()
           end
         end)
       end

@@ -7,7 +7,7 @@ local defaults = {
   review = {
     enabled = true,
     feedback = true,
-    quickfix = { position = "right", size = 32, auto_open = true, auto_close = true },
+    quickfix = { auto_open = true, auto_close = true },
     mappings = { accept_hunk = "ct", reject_hunk = "co", reject_with_reason = "cr", next_hunk = "]x", prev_hunk = "[x" },
     highlights = { added = "DiffAdd", removed = "DiffDelete" },
   },

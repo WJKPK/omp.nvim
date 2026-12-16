@@ -1,7 +1,8 @@
 local M = {}
 local api = vim.api
+local inline = require("omp.inline")
 local ns = api.nvim_create_namespace("omp.review")
-local files, mapped = {}, {}
+local files, conflicts, mapped = {}, {}, {}
 local cfg, actions, id, win, closed, group
 
 local function unmap(buf)
@@ -23,6 +24,29 @@ local function unmap(buf)
   end
   mapped[buf] = nil
 end
+local hunk_actions = {
+  { "accept_hunk", "Accept" },
+  { "reject_hunk", "Reject" },
+  { "reject_with_reason", "Reject with reason" },
+  { "prev_hunk", "Prev" },
+  { "next_hunk", "Next" },
+}
+
+local function hunk_hint(buf)
+  local parts = {}
+  for _, item in ipairs(hunk_actions) do
+    local action, label = unpack(item)
+    local lhs = cfg.mappings[action]
+    local mapping = lhs and mapped[buf][lhs]
+    if mapping and mapping.callback == actions[action] then
+      parts[#parts + 1] = lhs .. " " .. label
+    end
+  end
+  if #parts > 0 then
+    return { { table.concat(parts, " · "), "Comment" } }
+  end
+end
+
 local function decorate(buf, f)
   if not mapped[buf] then
     mapped[buf] = {}
@@ -40,40 +64,41 @@ local function decorate(buf, f)
     return
   end
   local count = api.nvim_buf_line_count(buf)
-  local old = vim.split(f.old or "", "\n", { plain = true })
+  local baseline = f.baseline or ""
+  local disk = f.disk
+  local old = vim.split(baseline, "\n", { plain = true })
+  local hint = not f.issue and hunk_hint(buf)
   for _, h in ipairs(f.hunks) do
     local start = h[4] == 0 and h[3] or h[3] - 1
     if h[4] > 0 and start < count then
-      api.nvim_buf_set_extmark(
-        buf,
-        ns,
-        start,
-        0,
-        { end_row = math.min(count, start + h[4]), hl_group = cfg.highlights.added, hl_eol = true, priority = 120 }
-      )
+      inline.mark(buf, ns, start, {
+        end_row = math.min(count, start + h[4]),
+        hl_group = cfg.highlights.added,
+        hl_eol = true,
+        priority = 120,
+      })
     end
     local lines = {}
     for i = h[1], h[1] + h[2] - 1 do
-      table.insert(lines, { { "− " .. (old[i] or ""):gsub("\r$", ""), cfg.highlights.removed } })
+      lines[#lines + 1] = { { "− " .. (old[i] or ""):gsub("\r$", ""), cfg.highlights.removed } }
     end
     if h[2] + h[4] == 0 then
       lines = {
-        {
-          {
-            f.new == false and "− empty file" or "+ empty file",
-            f.new == false and cfg.highlights.removed or cfg.highlights.added,
-          },
-        },
+        { { disk == false and "− empty file" or "+ empty file", disk == false and cfg.highlights.removed or cfg.highlights.added } },
       }
     end
+    if hint then
+      if start == 0 then
+        inline.mark(buf, ns, 0, { virt_lines = { hint } })
+      else
+        table.insert(lines, 1, hint)
+      end
+    end
     if #lines > 0 then
-      api.nvim_buf_set_extmark(
-        buf,
-        ns,
-        math.min(start, count - 1),
-        0,
-        { virt_lines = lines, virt_lines_above = start < count }
-      )
+      inline.mark(buf, ns, math.min(start, count - 1), {
+        virt_lines = lines,
+        virt_lines_above = start < count,
+      })
     end
   end
 end
@@ -84,7 +109,7 @@ function M.row(f, h)
   if h[4] > 0 then
     return h[3]
   end
-  local text = f.new or ""
+  local text = f.disk or ""
   local _, n = text:gsub("\n", "")
   return math.max(1, math.min(h[3] + 1, n + (text:sub(-1) == "\n" and 0 or 1)))
 end
@@ -100,6 +125,19 @@ end
 local function visible()
   return win and owned() and list_for_window(win) == id
 end
+local function has_entries()
+  return next(files) ~= nil or next(conflicts) ~= nil
+end
+local function project()
+  local view = vim.tbl_extend("force", {}, files)
+  for path, f in pairs(conflicts) do
+    view[path] = vim.tbl_extend("force", view[path] or { hunks = {} }, {
+      conflict_row = f.row,
+      conflict_count = f.count,
+    })
+  end
+  return view
+end
 local function update(explicit)
   local info = id and vim.fn.getqflist({ id = id, idx = 0, items = 0, nr = 0, context = 0 })
   if not info or info.id ~= id or type(info.context) ~= "table" or info.context.owner ~= "omp.review" then
@@ -108,19 +146,25 @@ local function update(explicit)
   end
   -- A new list necessarily becomes current. Defer creation rather than replacing
   -- the user's active list or truncating its newer history.
-  if not id and (not next(files) or (not explicit and vim.fn.getqflist({ id = 0 }).id ~= 0)) then
+  if not id and (not has_entries() or (not explicit and vim.fn.getqflist({ id = 0 }).id ~= 0)) then
     return
   end
   local selected = info and info.items[info.idx]
   local items = {}
   local idx = 1
-  for path, f in vim.spairs(files) do
+  for path, f in vim.spairs(project()) do
     local n = #f.hunks
     table.insert(items, {
       filename = path,
-      lnum = M.row(f, f.hunks[1]),
+      lnum = f.conflict_row or M.row(f, f.hunks[1]),
       col = 1,
-      text = ("%d hunk%s%s"):format(n, n == 1 and "" or "s", f.issue and " · " .. f.issue or ""),
+      text = ("%d hunk%s%s%s%s"):format(
+        n,
+        n == 1 and "" or "s",
+        f.issue and " · " .. f.issue or "",
+        f.blocked and " · " .. f.blocked or "",
+        f.conflict_count and (" · %d write conflict%s"):format(f.conflict_count, f.conflict_count == 1 and "" or "s") or ""
+      ),
       user_data = path,
     })
     if selected and selected.user_data == path then
@@ -139,7 +183,7 @@ local function update(explicit)
   end
 end
 function M.open()
-  if not cfg or not next(files) or require("omp.terminal").is_fullscreen() or visible() then
+  if not cfg or not has_entries() or require("omp.terminal").is_fullscreen() or visible() then
     return
   end
   -- Never change list history while an unrelated quickfix window is present.
@@ -159,15 +203,11 @@ function M.open()
   if not owned() or vim.fn.getqflist({ winid = 0 }).winid ~= 0 then
     return
   end
-  local pos = cfg.quickfix.position
-  local vertical = pos == "left" or pos == "right"
+  local placement = { top = "topleft ", bottom = "botright ", left = "topleft vertical ", right = "botright vertical " }
+  local prefix = placement[cfg.quickfix.position] or ""
+  local size = cfg.quickfix.size
   local previous = api.nvim_get_current_win()
-  vim.cmd(
-    ((pos == "top" or pos == "left") and "topleft " or "botright ")
-      .. (vertical and "vertical " or "")
-      .. "copen "
-      .. cfg.quickfix.size
-  )
+  vim.cmd(prefix .. "copen" .. (size and " " .. size or ""))
   win = api.nvim_get_current_win()
   closed = false
   api.nvim_set_current_win(previous)
@@ -187,26 +227,27 @@ function M.toggle()
     M.open()
   end
 end
-function M.refresh(state)
+function M.refresh(state, write_conflicts)
   if not cfg then
     return
   end
-  files = state
+  files, conflicts = state, write_conflicts or {}
+  local view = project()
   for buf in pairs(mapped) do
-    if not api.nvim_buf_is_loaded(buf) or not files[api.nvim_buf_get_name(buf)] then
+    if not api.nvim_buf_is_loaded(buf) or not view[api.nvim_buf_get_name(buf)] then
       unmap(buf)
     end
   end
-  if next(files) then
+  if has_entries() then
     for _, buf in ipairs(api.nvim_list_bufs()) do
-      local f = files[api.nvim_buf_get_name(buf)]
+      local f = view[api.nvim_buf_get_name(buf)]
       if f and api.nvim_buf_is_loaded(buf) then
         decorate(buf, f)
       end
     end
   end
   update(false)
-  if not next(files) then
+  if not has_entries() then
     if cfg.quickfix.auto_close then
       M.close()
     end
@@ -222,6 +263,29 @@ function M.refresh(state)
   end
 end
 local function navigate(forward)
+  local conflict_ns = api.nvim_create_namespace("omp.write_conflict")
+  local marks = api.nvim_buf_get_extmarks(0, conflict_ns, 0, -1, { details = true })
+  local rows = {}
+  for _, mark in ipairs(marks) do
+    if mark[4].virt_lines then
+      rows[#rows + 1] = mark[2]
+    end
+  end
+  if #rows > 0 then
+    local target = inline.next_gap(rows, vim.fn.line(".") - 1, forward, function(value)
+      return value
+    end)
+    if not target then
+      target = rows[1]
+      for _, at in ipairs(rows) do
+        if (forward and at < target) or (not forward and at > target) then
+          target = at
+        end
+      end
+    end
+    api.nvim_win_set_cursor(0, { target + 1, 0 })
+    return
+  end
   local path, row = api.nvim_buf_get_name(0), vim.fn.line(".")
   local first, last, target
   for name, f in vim.spairs(files) do

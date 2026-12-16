@@ -5,6 +5,7 @@ import * as path from "node:path";
 const skip =
 	/(^|\/)(\.git|\.hg|\.svn|node_modules|target|dist|build|\.venv|__pycache__|\.cache|\.direnv|vendor)(\/|$)/;
 const limit = 512 * 1024;
+const writeTtl = 30_000;
 type Snapshot = {
 	text: string | false;
 	mode: number;
@@ -63,6 +64,11 @@ export class Observer {
 	ambiguous = new Set<string>();
 	dirty = new Set<string>();
 	reserved: string | undefined;
+	writes = new Map<
+		number,
+		{ file: string; before: string | false; timer: Timer }
+	>();
+	writeFiles = new Map<string, number>();
 	watch?: fs.FSWatcher;
 	timer: Timer | undefined;
 	git = false;
@@ -191,8 +197,116 @@ export class Observer {
 		)
 			this.files.set(file, current);
 	}
+	writeStarted(operation: number, file: string, before: string | false) {
+		if (
+			this.closed ||
+			file === this.reserved ||
+			!this.allowed(file) ||
+			this.ignored(file) ||
+			this.writes.has(operation)
+		)
+			return;
+		const active = this.writeFiles.get(file);
+		if (active !== undefined) this.ambiguous.add(file);
+		if ([...this.calls.values()].some((set) => !set.size || set.has(file)))
+			this.ambiguous.add(file);
+		const timer = setTimeout(() => this.expireWrite(operation), writeTtl);
+		this.writes.set(operation, { file, before, timer });
+		this.writeFiles.set(file, (active ?? 0) + 1);
+	}
+	expireWrite(operation: number) {
+		const started = this.writes.get(operation);
+		if (!started) return;
+		this.writes.delete(operation);
+		clearTimeout(started.timer);
+		const count = this.writeFiles.get(started.file) ?? 0;
+		if (count <= 1) this.writeFiles.delete(started.file);
+		else this.writeFiles.set(started.file, count - 1);
+		if (this.closed) return;
+		this.ambiguous.add(started.file);
+		if (this.writeFiles.has(started.file)) return;
+		const concurrent = [...this.calls.values()].some(
+			(set) => !set.size || set.has(started.file),
+		);
+		if (concurrent) return;
+		this.ambiguous.delete(started.file);
+		this.change(started.file, true);
+	}
+	writeFinished(
+		operation: number,
+		file: string,
+		before: string | false,
+		after: string | false | undefined,
+	) {
+		const started = this.writes.get(operation);
+		if (!started || started.file !== file) return;
+		clearTimeout(started.timer);
+		this.writes.delete(operation);
+		const count = this.writeFiles.get(file) ?? 0;
+		if (count <= 1) this.writeFiles.delete(file);
+		else this.writeFiles.set(file, count - 1);
+		if (
+			this.closed ||
+			file === this.reserved ||
+			!this.allowed(file) ||
+			this.ignored(file)
+		)
+			return;
+		if (this.writeFiles.has(file)) {
+			this.ambiguous.add(file);
+			return;
+		}
+		const old = this.files.get(file) ?? absent;
+		const current = snapshot(file);
+		const currentRevision = current.issue
+			? undefined
+			: current.text === false
+				? false
+				: createHash("sha256").update(current.text).digest("hex");
+		const concurrent = [...this.calls.values()].some(
+			(set) => !set.size || set.has(file),
+		);
+		const verified =
+			!this.ambiguous.has(file) &&
+			!concurrent &&
+			started.before === before &&
+			!old.issue &&
+			started.before ===
+				(old.text === false
+					? false
+					: createHash("sha256").update(old.text).digest("hex")) &&
+			after !== undefined &&
+			after === currentRevision;
+		if (verified) this.files.set(file, current);
+		this.dirty.delete(file);
+		if (verified) {
+			this.ambiguous.delete(file);
+			if (old.text !== current.text || old.mode !== current.mode) {
+				this.emit({
+					type: "change",
+					file,
+					old: old.text,
+					new: current.text,
+					mode: old.mode,
+					origin: "user",
+				});
+			}
+			return;
+		}
+		if (concurrent) {
+			this.ambiguous.add(file);
+			return;
+		}
+		this.ambiguous.delete(file);
+		this.change(file, true);
+	}
 	change(file: string, uncertain: boolean) {
-		if (file === this.reserved || !this.allowed(file) || this.ignored(file))
+		if (
+			file === this.reserved ||
+			this.writeFiles.has(file) ||
+			!this.allowed(file) ||
+			this.ignored(file)
+		)
 			return;
 		const old = this.files.get(file) ?? absent;
 		if (old.issue === "snapshot budget exceeded") {
@@ -249,6 +363,11 @@ export class Observer {
 			else this.change(file, true);
 			files.add(file);
 		}
+		if (!files.size)
+			for (const file of this.writeFiles.keys()) this.ambiguous.add(file);
+		else
+			for (const file of files)
+				if (this.writeFiles.has(file)) this.ambiguous.add(file);
 		if (!files.size) this.reconcile = true;
 		for (const active of this.calls.values()) {
 			if (!active.size || !files.size)
@@ -262,12 +381,19 @@ export class Observer {
 		this.calls.delete(id);
 		for (const file of files) {
 			if ([...this.calls.values()].some((set) => set.has(file))) continue;
-			this.change(file, failed || this.ambiguous.delete(file));
+			this.change(
+				file,
+				failed ||
+					(this.writeFiles.has(file)
+						? this.ambiguous.has(file)
+						: this.ambiguous.delete(file)),
+			);
 		}
 	}
 	busy(file: string) {
 		return (
 			!this.ready ||
+			this.writeFiles.has(file) ||
 			[...this.calls.values()].some((set) => !set.size || set.has(file))
 		);
 	}
@@ -282,6 +408,9 @@ export class Observer {
 		this.running = false;
 		clearTimeout(this.timer);
 		this.watch?.close();
+		for (const { timer } of this.writes.values()) clearTimeout(timer);
+		this.writes.clear();
+		this.writeFiles.clear();
 		this.files.clear();
 	}
 }

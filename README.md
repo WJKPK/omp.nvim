@@ -69,10 +69,46 @@ from disk, so save unsaved edits if you want it to see them.
 
 Use `:OmpReviewOpen` when another quickfix list is active. `:OmpAcceptFile`,
 `:OmpRejectFile`, `:OmpAcceptAll` and `:OmpRejectAll` operate on pending changes.
+Without `review.quickfix.position` or `size`, OMP uses Neovim's `:copen` defaults.
 `omp.status()` reports file, hunk and issue counts. Set a mapping to `false` to disable it.
-Review stores local snapshots under `stdpath("state")/omp-review`. Unattributed
-writes are informational: inspect and accept the file, or undo manually.
-Rejections send source excerpts to the agent unless `review.feedback = false`.
+Each actionable hunk shows its configured review shortcuts in a virtual line:
+accept, reject, reject with reason, and previous/next hunk. Disabled mappings
+are omitted, and the hint disappears when the hunk is resolved.
+Review stores local snapshots under `stdpath("state")/omp-review`. On restore,
+a changed file is marked informational without disabling review on other
+files. Unattributed writes can be inspected and dismissed, but not rejected.
+Accept changes only review state. Reject reverts attributable agent changes
+against the current disk revision, and sends excerpts to the agent unless
+`review.feedback = false`.
+
+With review enabled, successful workspace saves notify the connected agent
+to re-read the files before editing. OMP batches saves over 250 ms and sends
+relative paths only, not contents. The note arrives during active work or on
+the next turn if the agent is idle. It cannot stop a write already in progress.
+
+### Unsaved edits and agent writes
+
+If the agent writes to a file with unsaved edits, OMP compares the buffer
+and disk against the last shared version. It merges independent edits into
+the buffer without saving. If edits overlap, or no trustworthy base is
+available, OMP shows an inline **Write conflict** instead.
+
+On a conflict, use `:OmpConflictKeep` to keep your text or
+`:OmpConflictUseDisk` to take the disk text. Taking the disk text does not
+accept the agent change in review. You can also edit the buffer yourself
+and run `:OmpConflictManual` to confirm the entire result.
+
+Use `:OmpConflictWrite` to save a reconciled buffer without Neovim's
+additional external-change prompt, or use `:write` and confirm when
+prompted. OMP checks the reviewed disk revision before writing. A new
+disk revision can invalidate prior choices. Commands that bypass Neovim's
+write hooks, and external processes that write without coordination, are
+not covered by the guard.
+
+A verified ordinary save also preserves pending review across independent
+edits. Review actions that would write the file wait for unsaved edits to
+be resolved and saved. Overlapping user edits cannot be rejected as agent
+changes; safe, independent agent hunks remain available.
 
 ## Agent Behavior
 
@@ -87,6 +123,13 @@ The project is split into two halves:
 
 1. **The Neovim Plugin (`lua/omp`):** A lightweight Lua script that hooks into `BufEnter`, `CursorMoved`, and `CursorHold` events. It actively tracks your focused file and broadcasts it via non-blocking `libuv` pipes to matching OMP sockets in `$XDG_RUNTIME_DIR/omp-nvim-sockets` (Linux) or the system temp directory (macOS).
 2. **The OMP Extension (`src/extension.ts`):** A native OMP extension that boots up alongside your terminal. It establishes a Unix domain socket and caches its location so Neovim can find it. When you send a prompt, it attaches your active file as a hidden note right after it.
+
+The file-change subsystem is separate from terminal and context integration:
+`document.lua` owns revision-bound review decisions; `merge.lua` computes
+three-way changes without I/O; `review.lua` coordinates the Neovim adapters
+and the extension. Verified save observations carry revision hashes for
+correlation. The separate batched agent note contains relative paths only.
+Filesystem observations alone are not proof of authorship.
 
 Run `:checkhealth omp` inside Neovim to verify the integration is working correctly.
 

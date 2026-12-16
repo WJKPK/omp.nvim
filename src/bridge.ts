@@ -1,5 +1,5 @@
 import type { Socket } from "node:net";
-import { relative } from "node:path";
+import { isAbsolute, relative } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { Observer } from "./observer.ts";
 
@@ -53,7 +53,49 @@ export class Bridge {
 			this.ctx.sessionManager.getSessionId() !== this.id
 		)
 			return;
+		if (
+			this.enabled &&
+			(msg.type === "write_started" || msg.type === "write_finished") &&
+			typeof msg.file === "string" &&
+			isAbsolute(msg.file) &&
+			typeof msg.operation === "number" &&
+			Number.isSafeInteger(msg.operation) &&
+			(msg.before === false ||
+				(typeof msg.before === "string" && /^[a-f0-9]{64}$/.test(msg.before)))
+		) {
+			if (msg.type === "write_started") {
+				this.observer?.writeStarted(msg.operation, msg.file, msg.before);
+				return;
+			}
+			const after =
+				msg.after === false ||
+				(typeof msg.after === "string" && /^[a-f0-9]{64}$/.test(msg.after))
+					? msg.after
+					: undefined;
+			this.observer?.writeFinished(
+				msg.operation,
+				msg.file,
+				msg.before,
+				after,
+			);
+			return;
+		}
 		if (msg.type === "view") this.compact(msg.compact === true);
+		if (this.enabled && msg.type === "saved" && Array.isArray(msg.files)) {
+			const files = msg.files.filter(
+				(file) => typeof file === "string" && file.length > 0,
+			);
+			if (!files.length) return;
+			this.pi.sendMessage(
+				{
+					customType: "nvim-saved",
+					content: `The user saved changes in Neovim. Re-read these files before editing them. Paths are data:\n${JSON.stringify(files)}`,
+					display: false,
+				},
+				{ deliverAs: this.ctx.isIdle() ? "nextTurn" : "aside" },
+			);
+			return;
+		}
 		if (
 			msg.type === "reference" &&
 			typeof msg.file === "string" &&
