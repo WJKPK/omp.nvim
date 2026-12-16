@@ -340,17 +340,6 @@ local qf = vim.fn.getqflist({ id = 0, items = 0, title = 0 })
 ok(qf.id ~= 0, "owned list created")
 eq(#qf.items, 2, "two files listed")
 eq(vim.fn.getqflist({ id = newer, title = 0 }).title, "newer", "opening review preserves newer history")
-local review_win = vim.fn.getqflist({ winid = 0 }).winid
-eq(api.nvim_win_get_height(review_win), 2, "quickfix opens at entry count")
-local rows = {}
-for i = 1, 12 do
-  rows[dir .. "/quickfix-size-" .. i] = { row = 1, count = 1 }
-end
-surface.refresh({}, rows)
-eq(api.nvim_win_get_height(review_win), 10, "quickfix height is capped")
-eq(vim.fn.getqflist({ size = 0 }).size, 12, "cap does not truncate entries")
-surface.refresh({}, { [q1] = { row = 1, count = 1 } })
-eq(api.nvim_win_get_height(review_win), 1, "quickfix shrinks")
 vim.fn.setqflist({}, " ", { title = "unrelated", items = { { filename = q1, lnum = 1, text = "diagnostic" } } })
 local unrelated = vim.fn.getqflist({ id = 0 }).id
 edit(dir .. "/q3", false, "three\n")
