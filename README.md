@@ -59,7 +59,7 @@ This plugin allows an active OMP terminal session to perfectly track your cursor
 `:OmpFloat` opens or focuses a floating window. `terminal.floating = true` makes
 it the default view. `:OmpHide`, `:close`, or toggling the float off hides the
 window without stopping OMP. Reopening it keeps the same session and draft.
-Exiting OMP itself ends the process.
+Exiting OMP closes its terminal window, regardless of exit status.
 
 The Visual mapping adds a `path:start-end` reference to the managed OMP
 composer without submitting the prompt or copying the selected text. It
@@ -69,7 +69,9 @@ from disk, so save unsaved edits if you want it to see them.
 
 Use `:OmpReviewOpen` when another quickfix list is active. `:OmpAcceptFile`,
 `:OmpRejectFile`, `:OmpAcceptAll` and `:OmpRejectAll` operate on pending changes.
-Without `review.quickfix.position` or `size`, OMP uses Neovim's `:copen` defaults.
+Horizontal review quickfix windows grow and shrink with the list, up to 10
+rows by default. Set `review.quickfix.size` to change this cap; additional
+entries remain scrollable. For `left` or `right`, `size` sets the window width.
 `omp.status()` reports file, hunk and issue counts. Set a mapping to `false` to disable it.
 Each actionable hunk shows its configured review shortcuts in a virtual line:
 accept, reject, reject with reason, and previous/next hunk. Disabled mappings

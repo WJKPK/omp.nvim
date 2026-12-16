@@ -85,6 +85,31 @@ wait_for(function()
 end, "exiting OMP should close its floating window")
 omp.float()
 assert(vim.b.terminal_job_id ~= job and api.nvim_win_get_config(0).relative == "editor")
+local terminal = require("omp.terminal")
+terminal.shutdown()
+for _, mode in ipairs({ "split", "float", "fullscreen", "hidden" }) do
+  for _, status in ipairs({ 0, 7 }) do
+    terminal.setup({ cmd = { "sh", "-c", "read -r line; exit " .. status } })
+    if mode == "float" or mode == "fullscreen" then
+      terminal[mode]()
+    else
+      terminal.focus()
+    end
+    local win, term_buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    local term_job = vim.b[term_buf].terminal_job_id
+    local term_tab = api.nvim_get_current_tabpage()
+    if mode == "hidden" then
+      terminal.hide()
+    end
+    api.nvim_chan_send(term_job, "\n")
+    wait_for(function()
+      return not api.nvim_buf_is_valid(term_buf)
+    end, mode .. " terminal buffer remained after exit " .. status)
+    assert(not api.nvim_win_is_valid(win), mode .. " terminal window remained")
+    assert(mode ~= "fullscreen" or not api.nvim_tabpage_is_valid(term_tab))
+    assert(api.nvim_get_current_win() == editor)
+  end
+end
 
 client:close()
 server:close()

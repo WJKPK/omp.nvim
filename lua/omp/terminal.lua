@@ -70,14 +70,13 @@ local function start_job()
     env = env,
     on_exit = function(id)
       if job_id == id then
-        local closing_float = float_win
-        float_win = nil
+        local exited_buffer = buffer
         job_id, buffer = nil, nil
-        visible_mode, split_win, fullscreen_win, fullscreen_tab = nil, nil, nil, nil
-        emit_view(false, false)
-        if valid_win(closing_float) then
-          vim.api.nvim_win_close(closing_float, false)
+        split_win, float_win, fullscreen_win, fullscreen_tab, previous_tab = nil, nil, nil, nil, nil
+        if exited_buffer and vim.api.nvim_buf_is_valid(exited_buffer) then
+          vim.api.nvim_buf_delete(exited_buffer, { force = true })
         end
+        set_visible(nil)
       end
     end,
   })

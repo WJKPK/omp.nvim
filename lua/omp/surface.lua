@@ -125,6 +125,14 @@ end
 local function visible()
   return win and owned() and list_for_window(win) == id
 end
+local function vertical()
+  local position = cfg.quickfix.position
+  return position == "left" or position == "right"
+end
+local function quickfix_height()
+  local count = vim.fn.getqflist({ id = id, size = 0 }).size
+  return math.max(1, math.min(count, cfg.quickfix.size or 10))
+end
 local function has_entries()
   return next(files) ~= nil or next(conflicts) ~= nil
 end
@@ -206,6 +214,9 @@ function M.open()
   local placement = { top = "topleft ", bottom = "botright ", left = "topleft vertical ", right = "botright vertical " }
   local prefix = placement[cfg.quickfix.position] or ""
   local size = cfg.quickfix.size
+  if not vertical() then
+    size = quickfix_height()
+  end
   local previous = api.nvim_get_current_win()
   vim.cmd(prefix .. "copen" .. (size and " " .. size or ""))
   win = api.nvim_get_current_win()
@@ -247,6 +258,13 @@ function M.refresh(state, write_conflicts)
     end
   end
   update(false)
+  -- Resizing the sole split would grow 'cmdheight' instead of an editor window.
+  if visible() and not vertical() and vim.fn.winlayout()[1] ~= "leaf" and (has_entries() or not cfg.quickfix.auto_close) then
+    local height = quickfix_height()
+    if api.nvim_win_get_height(win) ~= height then
+      api.nvim_win_set_height(win, height)
+    end
+  end
   if not has_entries() then
     if cfg.quickfix.auto_close then
       M.close()
