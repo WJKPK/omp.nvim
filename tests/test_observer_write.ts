@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import type { Socket } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Socket } from "node:net";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { Bridge } from "../src/bridge.ts";
 import { Observer } from "../src/observer.ts";
@@ -37,7 +37,8 @@ try {
 	)
 		fail("verified write did not retain the change fields and user origin");
 	observer.change(file, true);
-	if (events.length !== 1) fail("verified write was reported again by the observer");
+	if (events.length !== 1)
+		fail("verified write was reported again by the observer");
 	observer.close();
 	fs.writeFileSync(file, "before");
 	const protocolEvents: Record<string, unknown>[] = [];
@@ -124,17 +125,70 @@ try {
 		orphanEvents[0]?.new !== "orphaned-save"
 	)
 		fail("orphaned write did not reconcile as one unattributed change");
-	orphan.writeFinished(
-		4,
-		file,
-		revision("raced"),
-		revision("orphaned-save"),
-	);
+	orphan.writeFinished(4, file, revision("raced"), revision("orphaned-save"));
 	if (orphanEvents.length !== 1)
 		fail("late write-finished duplicated the orphan reconciliation");
 	orphan.close();
+
+	const earlyEvents: Record<string, unknown>[] = [];
+	const early = new Observer(root, (event) =>
+		earlyEvents.push(event as Record<string, unknown>),
+	);
+	early.writeStarted(5, file, revision("before"));
+	fs.writeFileSync(file, "early-save");
+	early.writeFinished(5, file, revision("before"), revision("early-save"));
+	if (earlyEvents.length !== 0)
+		fail("write before initial inventory was reported as unattributed");
+	if (early.files.get(file)?.text !== "early-save")
+		fail("write before initial inventory did not adopt the saved revision");
+	early.close();
+
+	const watchRoot = path.join(root, "watch");
+	const watchedFile = path.join(watchRoot, "src", "a.txt");
+	const buildFile = path.join(watchRoot, "build", "ignored.txt");
+	fs.mkdirSync(path.join(watchRoot, "src"), { recursive: true });
+	fs.mkdirSync(path.join(watchRoot, "build"), { recursive: true });
+	fs.writeFileSync(watchedFile, "a");
+	fs.writeFileSync(buildFile, "ignored");
+	const watchEvents: Record<string, unknown>[] = [];
+	const watching = new Observer(watchRoot, (event) =>
+		watchEvents.push(event as Record<string, unknown>),
+	);
+	const waitFor = async (check: () => boolean, what: string) => {
+		const deadline = Date.now() + 3000;
+		while (!check()) {
+			if (Date.now() >= deadline) fail(`timed out waiting for ${what}`);
+			await Bun.sleep(20);
+		}
+	};
+	await watching.start();
+	fs.writeFileSync(watchedFile, "changed");
+	await waitFor(() => watchEvents.length >= 1, "nested directory watcher");
+	const watchedChange = watchEvents[0];
+	if (
+		watchedChange?.type !== "change" ||
+		watchedChange.file !== watchedFile ||
+		watchedChange.old !== "a" ||
+		watchedChange.new !== "changed" ||
+		watchedChange.issue !== "unattributed write"
+	)
+		fail("nested directory change was not reported");
+	const createdDir = path.join(watchRoot, "src", "new");
+	const createdFile = path.join(createdDir, "b.txt");
+	fs.mkdirSync(createdDir);
+	fs.writeFileSync(createdFile, "b");
+	await waitFor(
+		() => watchEvents.some((event) => event.file === createdFile),
+		"watcher for newly created directory",
+	);
+	const beforeIgnored = watchEvents.length;
+	fs.writeFileSync(buildFile, "still ignored");
+	await Bun.sleep(150);
+	if (watchEvents.length !== beforeIgnored)
+		fail("skipped directory produced watcher events");
+	watching.close();
 } finally {
 	fs.rmSync(root, { recursive: true, force: true });
 }
 
-console.log("PASS: observer immediate write attribution tests passed");
+console.log("PASS: observer write attribution and watcher tests passed");

@@ -69,7 +69,8 @@ export class Observer {
 		{ file: string; before: string | false; timer: Timer }
 	>();
 	writeFiles = new Map<string, number>();
-	watch?: fs.FSWatcher;
+	watches = new Map<string, fs.FSWatcher>();
+	watchWarned = false;
 	timer: Timer | undefined;
 	git = false;
 	running = false;
@@ -111,29 +112,107 @@ export class Observer {
 			}).exitCode !== 1
 		);
 	}
-	async start() {
-		this.running = true;
+	allowedDir(dir: string) {
+		const rel = path.relative(this.root, dir);
+		if (
+			rel.startsWith("../") ||
+			rel === ".." ||
+			rel.includes("\n") ||
+			skip.test(rel)
+		)
+			return false;
 		try {
-			this.watch = fs.watch(this.root, { recursive: true }, (_, name) => {
-				if (!name || skip.test(name)) return;
-				const file = path.resolve(this.root, name);
-				this.dirty.add(file);
-				if (!this.timer) this.timer = setTimeout(() => this.flush(), 100);
-			});
-			this.watch.on("error", () =>
+			return fs.realpathSync(dir) === dir;
+		} catch {
+			return false;
+		}
+	}
+	watchDir(dir: string) {
+		if (this.closed || this.watches.has(dir) || !this.allowedDir(dir))
+			return false;
+		let watcher: fs.FSWatcher;
+		try {
+			watcher = fs.watch(dir, (_, name) => this.onWatch(dir, name));
+		} catch {
+			return false;
+		}
+		this.watches.set(dir, watcher);
+		watcher.on("error", () => {
+			if (this.watches.get(dir) === watcher) this.watches.delete(dir);
+			try {
+				watcher.close();
+			} catch {}
+			if (!this.closed && !this.watchWarned) {
+				this.watchWarned = true;
 				this.emit({
 					type: "warning",
 					message: "Workspace watcher failed; only tool snapshots reliable",
-				}),
-			);
+				});
+			}
+		});
+		return true;
+	}
+	onWatch(dir: string, name: string | Buffer | null) {
+		if (this.closed || !name) return;
+		const entry = typeof name === "string" ? name : name.toString();
+		const file = path.resolve(dir, entry);
+		const rel = path.relative(this.root, file);
+		if (
+			!rel ||
+			rel === ".." ||
+			rel.startsWith("../") ||
+			rel.includes("\n") ||
+			skip.test(rel)
+		)
+			return;
+		const st = fs.lstatSync(file, { throwIfNoEntry: false });
+		if (st?.isDirectory()) {
+			void this.watchTree(file);
+			return;
+		}
+		if (!st) this.unwatchTree(file);
+		this.dirty.add(file);
+		if (!this.timer) this.timer = setTimeout(() => this.flush(), 100);
+	}
+	async watchTree(dir: string) {
+		if (this.closed || !this.allowedDir(dir) || !this.watchDir(dir)) return;
+		let entries: fs.Dirent[];
+		try {
+			entries = await fs.promises.readdir(dir, { withFileTypes: true });
 		} catch {
+			return;
+		}
+		if (this.closed) return;
+		for (const entry of entries) {
+			const file = path.join(dir, entry.name);
+			const rel = path.relative(this.root, file);
+			if (skip.test(rel)) continue;
+			if (entry.isDirectory()) await this.watchTree(file);
+			else if (entry.isFile()) this.dirty.add(file);
+		}
+		if (this.dirty.size && !this.timer)
+			this.timer = setTimeout(() => this.flush(), 100);
+	}
+	unwatchTree(dir: string) {
+		for (const [watched, watcher] of this.watches) {
+			if (watched !== dir && !watched.startsWith(dir + path.sep)) continue;
+			this.watches.delete(watched);
+			try {
+				watcher.close();
+			} catch {}
+		}
+	}
+	async start() {
+		this.running = true;
+		if (!this.watchDir(this.root))
 			this.emit({
 				type: "warning",
 				message: "No recursive filesystem watcher",
 			});
-		}
 		await this.inventory(false);
 		this.ready = true;
+		if (this.dirty.size && !this.timer)
+			this.timer = setTimeout(() => this.flush(), 0);
 	}
 	async inventory(final: boolean) {
 		const missing = final ? new Set(this.files.keys()) : undefined;
@@ -162,6 +241,7 @@ export class Observer {
 			if (!rel || skip.test(rel)) continue;
 			const file = path.resolve(this.root, rel);
 			if (!this.allowed(file)) continue;
+			if (!final) this.watchDir(path.dirname(file));
 			if (final) {
 				missing?.delete(file);
 				this.change(file, true);
@@ -223,6 +303,7 @@ export class Observer {
 		if (count <= 1) this.writeFiles.delete(started.file);
 		else this.writeFiles.set(started.file, count - 1);
 		if (this.closed) return;
+		if (!this.ready && !this.files.has(started.file)) return;
 		this.ambiguous.add(started.file);
 		if (this.writeFiles.has(started.file)) return;
 		const concurrent = [...this.calls.values()].some(
@@ -256,6 +337,7 @@ export class Observer {
 			this.ambiguous.add(file);
 			return;
 		}
+		const known = this.files.has(file);
 		const old = this.files.get(file) ?? absent;
 		const current = snapshot(file);
 		const currentRevision = current.issue
@@ -266,6 +348,20 @@ export class Observer {
 		const concurrent = [...this.calls.values()].some(
 			(set) => !set.size || set.has(file),
 		);
+		if (
+			!this.ready &&
+			!known &&
+			!this.ambiguous.has(file) &&
+			!concurrent &&
+			started.before === before &&
+			after !== undefined &&
+			after === currentRevision &&
+			!current.issue
+		) {
+			this.files.set(file, current);
+			this.dirty.delete(file);
+			return;
+		}
 		const verified =
 			!this.ambiguous.has(file) &&
 			!concurrent &&
@@ -407,7 +503,12 @@ export class Observer {
 		this.closed = true;
 		this.running = false;
 		clearTimeout(this.timer);
-		this.watch?.close();
+		for (const watcher of this.watches.values()) {
+			try {
+				watcher.close();
+			} catch {}
+		}
+		this.watches.clear();
 		for (const { timer } of this.writes.values()) clearTimeout(timer);
 		this.writes.clear();
 		this.writeFiles.clear();
